@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-02
+
 ### Added
 
 - Add `lifecycle` capacity tracking for LRU/LFU and FIFO through `CapacityPolicy`/`EvictionOptions`, with mutually exclusive global/per-shard entry limits and optional estimator-based live-entry weight budgets.
@@ -27,6 +29,10 @@ All notable changes to this project will be documented in this file.
 - Reserve expected destination capacity before the first entry moves into an empty migration shard. Uniform migrations avoid repeated growth copies, while occupied or skewed destinations retain panic-safe staging.
 - Apply entry/time budgets to cooperative `rebalance_to(background = true)`, which returns after completion. `spawn_rebalance()` returns a supervised worker handle. User Hash/Clone/Drop work and lock waits can exceed the requested time budget, and observed overruns are reported.
 
+### Compatibility
+
+- Preserve the synchronous map and entry handles' unwind safety traits when the `lifecycle` feature is enabled.
+
 ### Tests and benchmarks
 
 - Add C-series policy, maintenance, callback, recovery and scheduler regression coverage, an eight-lane feature matrix, and a serial capacity-policy benchmark. Local correctness checks pass, while the 20% overhead target remains open for workload-specific validation.
@@ -34,6 +40,11 @@ All notable changes to this project will be documented in this file.
 - Cover migration budgets, pause/resume, worker cancellation and restart, generation replacement, worker panics, hasher Clone failures, and cancellation of async join while routing is blocked.
 - Add a sync/async A/B diagnostic driver with separate throughput, latency and allocation/clone-count passes, baseline adapters, and explicitly labelled migration work units.
 - Extend rebalance and Cow examples and the English/Chinese usage guidance.
+
+### Dependencies and CI
+
+- Refresh the locked dependencies since 2.4.1, including hashbrown 0.17.2 and rand 0.10.4.
+- Update GitHub Actions and the SARIF tools. Use the checked-in Cargo.lock for CI and crates.io publishing.
 
 ## [2.4.1] - 2026-11-07
 

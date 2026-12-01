@@ -287,7 +287,7 @@ fn unrelated_dirty_failure_does_not_reset_fifo_age_of_a_replacement() {
     map.insert(0, 10);
     map.insert(1, 11);
     fail_weight.store(true, Ordering::Relaxed);
-    assert!(catch_unwind(AssertUnwindSafe(|| map.insert(2, 12))).is_err());
+    assert!(catch_unwind(|| map.insert(2, 12)).is_err());
     assert!(map.eviction_runtime_stats().dirty);
     // This key was never removed. Repair must distinguish its replacement
     // from the remove-and-reinsert case instead of resetting every dirty age.

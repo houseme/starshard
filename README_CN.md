@@ -17,9 +17,9 @@ Starshard 是一个高性能、延迟初始化分片的并发 `HashMap`。
 
 ## 当前状态
 
-当前 crate 版本为 `2.4.1`。发布变更记录在 [CHANGELOG.md](CHANGELOG.md#241---2026-11-07)。
+当前 crate 版本为 `2.4.2`。发布变更记录在 [CHANGELOG.md](CHANGELOG.md#242---2026-12-02)。
 
-`2.4.1` 补齐迁移、修改操作和复制 fanout 的 panic 恢复边界，并修正迁移统计。详见 [2.4.0 补丁升级说明](MIGRATION-1X-TO-2X_CN.md#46-从-240-升级到-241)。
+`2.4.2` 新增按需启用的容量淘汰、分片级写时复制快照和可监督重平衡。配置限制与性能取舍见变更记录。
 
 截至 `v2.4.0` 已交付的 Roadmap 主能力：
 - 自适应分片扩容与重平衡（停顿式 + 在线渐进）。
@@ -36,9 +36,9 @@ Starshard 是一个高性能、延迟初始化分片的并发 `HashMap`。
 
 ```toml
 [dependencies]
-starshard = { version = "2.4.1", features = ["async", "rayon", "serde", "lifecycle", "advanced"] }
+starshard = { version = "2.4.2", features = ["async", "rayon", "serde", "lifecycle", "advanced"] }
 # 最小依赖：
-# starshard = "2.4.1"
+# starshard = "2.4.2"
 ```
 
 ## 5 分钟上手路径

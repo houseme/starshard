@@ -11,6 +11,7 @@ use rustc_hash::FxBuildHasher;
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hash};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -55,7 +56,11 @@ impl<K> Default for Stripe<K> {
 }
 
 struct Configured<K, V> {
-    options: EvictionOptions<K, V>,
+    // Options are validated before publication and never mutated by the map.
+    // A panicking weigher cannot change them; the mutation ticket and staged
+    // reconciliation preserve the map's recovery path. Its private captures
+    // should not remove the map's existing unwind traits.
+    options: AssertUnwindSafe<EvictionOptions<K, V>>,
     stripes: [RwLock<Stripe<K>>; STRIPES],
     entries: AtomicUsize,
     retired_stripes: AtomicU64,
@@ -200,7 +205,7 @@ impl<K, V> LifecycleState<K, V> {
         options.validate()?;
         self.configured
             .set(Box::new(Configured {
-                options,
+                options: AssertUnwindSafe(options),
                 stripes: std::array::from_fn(|_| RwLock::new(Stripe::default())),
                 entries: AtomicUsize::new(0),
                 retired_stripes: AtomicU64::new(0),
