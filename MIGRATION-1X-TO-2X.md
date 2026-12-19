@@ -3,7 +3,7 @@
 ## 1. Scope
 
 - 1.x line: `1.0.0` to `1.2.x`
-- 2.x line: `2.0.0` to `2.4.x`
+- 2.x line: `2.0.0` to `2.5.x`
 
 This document focuses on **usage-level** differences and migration guidance.
 
@@ -120,18 +120,26 @@ User code panicking during a transaction does not roll back earlier operations. 
 
 The release also refreshes dependencies, including Tokio 1.54.1. Existing limitations remain: no autonomous TTL/eviction scheduler, no measured lock profiling, no enforced migration time budget, and no consensus or quorum reads. Workload-specific throughput/p99 and live replica fault behavior still require deployment validation.
 
+### 4.7 Upgrading from 2.4.2 to 2.5.0
+
+Public signatures, feature defaults and serialized formats are unchanged. Version 2.4.2 introduced capacity eviction, shard-level Cow views and supervised migration. Version 2.5.0 reduces migration work and improves recovery.
+
+- Missing deletes and conditional updates keep uninitialized slots empty. Ordinary deletes during migration remove from the owning shard. Dashboards may report fewer initialized active slots.
+- Batch reads preserve input order and duplicate positions. Use a snapshot for a consistent multi-key read. During migration, cold-shard initialization may wait for a bounded group of reads.
+- Clear and drain prepare all Cow copies before removing entries. A clone panic during preparation leaves the contents intact. Earlier transaction writes may still survive a later panic.
+
 ## 5. Feature Flag Reminder
 
 If migrating from early 1.x, re-check `Cargo.toml` feature selection:
 
 ```toml
 [dependencies]
-starshard = { version = "2.4.1", features = ["async", "rayon", "serde", "lifecycle", "advanced"] }
+starshard = { version = "2.5.0", features = ["full"] }
 ```
 
 ## 6. Migration Checklist
 
-1. Upgrade dependency to 2.x (recommended: `2.4.x`).
+1. Upgrade dependency to 2.x (recommended: `2.5.x`).
 2. Review constructor entry points:
    - external input -> use `try_with_*`
    - fixed internal params -> compatibility constructors are fine

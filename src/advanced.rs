@@ -31,49 +31,41 @@ pub enum TxnOp<K, V> {
     Remove(K),
 }
 
+impl<K, V> TxnOp<K, V> {
+    pub(crate) fn key(&self) -> &K {
+        match self {
+            Self::Read(key) | Self::Write(key, _) | Self::Remove(key) => key,
+        }
+    }
+}
+
 /// Transaction context for coordinated multi-key operations.
 pub struct Transaction<K, V> {
-    /// Operations within transaction
     pub(crate) ops: Vec<TxnOp<K, V>>,
-    /// Keys mentioned by read operations (not an MVCC conflict detector)
-    pub(crate) read_set: Vec<K>,
-    /// Keys mentioned by write operations
-    pub(crate) write_set: Vec<K>,
-    /// Transaction version (epoch)
-    #[allow(dead_code)]
-    pub(crate) version: u64,
 }
 
 impl<K: Clone, V: Clone> Transaction<K, V> {
     /// Create new transaction
     #[tracing::instrument(level = "trace")]
     pub fn new() -> Self {
-        Self {
-            ops: Vec::new(),
-            read_set: Vec::new(),
-            write_set: Vec::new(),
-            version: 0,
-        }
+        Self { ops: Vec::new() }
     }
 
     /// Add a read operation
     #[tracing::instrument(skip(self, key), level = "trace")]
     pub fn read(&mut self, key: K) {
-        self.read_set.push(key.clone());
         self.ops.push(TxnOp::Read(key));
     }
 
     /// Add a write operation
     #[tracing::instrument(skip(self, key, value), level = "trace")]
     pub fn write(&mut self, key: K, value: V) {
-        self.write_set.push(key.clone());
         self.ops.push(TxnOp::Write(key, value));
     }
 
     /// Add a remove operation
     #[tracing::instrument(skip(self, key), level = "trace")]
     pub fn remove(&mut self, key: K) {
-        self.write_set.push(key.clone());
         self.ops.push(TxnOp::Remove(key));
     }
 

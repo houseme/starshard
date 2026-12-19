@@ -1,7 +1,7 @@
 //! Tests for Version 1.0.0 Advanced Features
 //!
 //! This test suite covers:
-//! - Atomic transactions (MVCC-based)
+//! - Pessimistic shard transactions
 //! - Compare-and-swap (CAS) operations
 //! - Copy-on-write (CoW) snapshots
 //! - Versioned snapshots and time-travel queries
@@ -10,10 +10,7 @@
 
 #[cfg(feature = "advanced")]
 mod advanced_tests {
-    use starshard::{
-        ShardedHashMap, Transaction, TransactionResult,
-        advanced::{QuorumConfig, Replica, ReplicaError, ReplicationOp},
-    };
+    use starshard::{ShardedHashMap, Transaction, TransactionResult};
     use std::sync::Arc;
 
     // ========== Transaction Tests ==========
@@ -435,7 +432,10 @@ mod advanced_tests {
     #[cfg(feature = "async")]
     mod async_tests {
         use super::*;
-        use starshard::AsyncShardedHashMap;
+        use starshard::{
+            AsyncShardedHashMap,
+            advanced::{QuorumConfig, Replica, ReplicaError, ReplicationOp},
+        };
         use std::sync::Arc;
 
         #[tokio::test]

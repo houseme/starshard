@@ -1,105 +1,102 @@
-// Example: Transaction Stress Test (Deadlock Detection)
-// Run with: cargo run --example stress_test_transaction --features "advanced" --release
-
-use rand::RngExt;
-#[cfg(feature = "advanced")]
-use starshard::{ShardedHashMap, Transaction};
-#[cfg(feature = "advanced")]
-use std::sync::{Arc, Barrier};
-#[cfg(feature = "advanced")]
-use std::thread;
-#[cfg(feature = "advanced")]
-use std::time::Instant;
-
-const NUM_THREADS: usize = 8;
-const NUM_ACCOUNTS: usize = 100;
-const TRANSACTIONS_PER_THREAD: usize = 10_000;
-const INITIAL_BALANCE: i32 = 1000;
+//! cargo run --release --features advanced --example stress_test_transaction
+//! Competing writers reverse their key order. Every coherent snapshot must
+//! contain a matching version on both sides of each pair, even during resize.
 
 #[cfg(not(feature = "advanced"))]
 fn main() {
-    println!("This example requires the 'advanced' feature.");
-    println!(
-        "Run with: cargo run --example stress_test_transaction --features \"advanced\" --release"
-    );
+    eprintln!("Run with cargo run --release --features advanced --example stress_test_transaction");
 }
 
 #[cfg(feature = "advanced")]
 fn main() {
-    println!("=== Starshard Transaction Stress Test ===");
-    println!("Threads: {}", NUM_THREADS);
-    println!("Accounts: {}", NUM_ACCOUNTS);
-    println!("Txns/Thread: {}", TRANSACTIONS_PER_THREAD);
-    println!("Total Txns: {}", NUM_THREADS * TRANSACTIONS_PER_THREAD);
+    use rand::{RngExt, SeedableRng, rngs::SmallRng};
+    use starshard::{
+        RebalanceOptions, ShardedHashMap, SnapshotMode, Transaction, TransactionResult,
+    };
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    let map: ShardedHashMap<usize, i32> = ShardedHashMap::new(16);
-
-    // Initialize accounts
-    for i in 0..NUM_ACCOUNTS {
-        map.insert(i, INITIAL_BALANCE);
-    }
-
-    let barrier = Arc::new(Barrier::new(NUM_THREADS));
-    let mut handles = Vec::new();
-
-    let start = Instant::now();
-
-    for _t_id in 0..NUM_THREADS {
+    const WORKERS: usize = 8;
+    const PAIRS: usize = 50;
+    const TRANSACTIONS: usize = 10_000;
+    const CHECK_EVERY: usize = 250;
+    let map = ShardedHashMap::with_snapshot_mode(16, SnapshotMode::Cow);
+    map.batch_insert((0..2 * PAIRS).map(|key| (key, 0)));
+    let verify = |map: &ShardedHashMap<usize, usize>| {
+        let view = map.snapshot_view();
+        assert_eq!(view.len(), 2 * PAIRS);
+        let mut values = [None; 2 * PAIRS];
+        for (&key, &value) in view.iter() {
+            assert!(values[key].replace(value).is_none(), "duplicate key {key}");
+        }
+        for [left, right] in values.as_chunks::<2>().0 {
+            assert_eq!(
+                left,
+                right,
+                "torn transaction at version {}",
+                view.version()
+            );
+        }
+    };
+    let barrier = Arc::new(Barrier::new(WORKERS + 1));
+    let (finished, done) = mpsc::channel();
+    let mut workers = Vec::new();
+    for worker in 0..WORKERS {
         let map = map.clone();
         let barrier = barrier.clone();
-
-        handles.push(thread::spawn(move || {
-            let mut rng = rand::rng();
+        let finished = finished.clone();
+        workers.push(thread::spawn(move || {
+            let mut rng = SmallRng::seed_from_u64(worker as u64);
             barrier.wait();
-
-            for _ in 0..TRANSACTIONS_PER_THREAD {
-                let from = rng.random_range(0..NUM_ACCOUNTS);
-                let mut to = rng.random_range(0..NUM_ACCOUNTS);
-                while from == to {
-                    to = rng.random_range(0..NUM_ACCOUNTS);
+            for i in 0..TRANSACTIONS {
+                if i % CHECK_EVERY == 0 {
+                    if worker == 0 {
+                        let target = if map.shard_count() == 16 { 31 } else { 16 };
+                        map.start_rebalance_online(target).unwrap();
+                        map.advance_rebalance_with_options(&RebalanceOptions {
+                            batch_size: 7,
+                            ..Default::default()
+                        });
+                    }
+                    verify(&map);
                 }
-                let _amount = 10;
-
-                // Build transaction: move `amount` from `from` to `to`
-                // In a real app, we'd read balances inside the txn logic or optimistically.
-                // Here we just blindly decrement/increment to stress the locking mechanism.
-                // Note: This logic is slightly flawed for correctness (balances could go negative),
-                // but perfect for stressing the lock ordering and deadlock avoidance.
-
+                let first = 2 * rng.random_range(0..PAIRS) + worker % 2;
+                let version = worker * TRANSACTIONS + i + 1;
                 let mut txn = Transaction::new();
-                // We need to read to ensure we have the latest value if we were doing CAS,
-                // but `execute_transaction` in this lib applies ops blindly.
-                // To make it slightly more realistic, let's just do writes.
-                // Since we can't read-modify-write atomically inside the current `Transaction` struct
-                // (it just has a list of ops), we can't strictly enforce balance invariants
-                // without external logic.
-                // However, for deadlock testing, we just need to touch multiple shards.
-
-                // We simulate a transfer by writing to both keys.
-                // The values don't matter as much as the locks.
-                txn.write(from, 0); // Dummy write
-                txn.write(to, 0); // Dummy write
-
-                // Also maybe a read
-                txn.read(from);
-
-                let _ = map.execute_transaction(txn);
+                txn.write(first, version);
+                txn.write(first ^ 1, version);
+                txn.read(first);
+                assert!(matches!(
+                    map.execute_transaction(txn),
+                    TransactionResult::Committed(())
+                ));
             }
+            finished.send(()).unwrap();
         }));
     }
-
-    for h in handles {
-        h.join().unwrap();
+    drop(finished);
+    let start = Instant::now();
+    barrier.wait();
+    for _ in 0..WORKERS {
+        done.recv_timeout(Duration::from_secs(60))
+            .expect("worker panicked or failed to finish within 60 seconds");
     }
-
-    let duration = start.elapsed();
-    println!("\nTime: {:?}", duration);
+    let elapsed = start.elapsed();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    map.advance_rebalance(usize::MAX);
+    assert_eq!(map.rebalance_status().state, "idle");
+    assert_eq!(map.len(), 2 * PAIRS);
+    verify(&map);
     println!(
-        "Throughput: {:.2} Txn/sec",
-        (NUM_THREADS * TRANSACTIONS_PER_THREAD) as f64 / duration.as_secs_f64()
+        "{}",
+        serde_json::json!({
+            "workers": WORKERS, "transactions": WORKERS * TRANSACTIONS,
+            "snapshots_checked": WORKERS * TRANSACTIONS.div_ceil(CHECK_EVERY) + 1,
+            "elapsed_ns": elapsed.as_nanos(),
+            "transactions_per_second": (WORKERS * TRANSACTIONS) as f64 / elapsed.as_secs_f64()
+        })
     );
-
-    // Verify map is still accessible
-    assert_eq!(map.len(), NUM_ACCOUNTS);
-    println!("Test completed successfully (no deadlocks).");
 }

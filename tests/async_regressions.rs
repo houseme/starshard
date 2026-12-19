@@ -514,3 +514,24 @@ async fn batch_lazy_producers_can_read_the_same_map() {
     assert_eq!(removed, 1);
     assert!(map.is_empty().await);
 }
+
+#[tokio::test]
+async fn utilization_does_not_wait_for_a_shard_writer() {
+    let map = map(4);
+    map.batch_insert([(0, 0), (1, 1), (5, 5)]).await;
+    map.remove(&0).await;
+    let held = HeldShard::acquire(map.clone(), 1).await;
+    tokio::task::yield_now().await;
+    let mut utilization = Box::pin(map.shard_utilization());
+    assert_eq!(
+        poll_once(utilization.as_mut()),
+        std::task::Poll::Ready(50.0)
+    );
+    drop(held);
+    let stats = map.shard_stats().await;
+    assert_eq!((stats.initialized, stats.empty, stats.max_load), (2, 1, 2));
+    assert_eq!(stats.avg_load, 1.0);
+    assert_eq!(map.shard_utilization().await, stats.utilization_percent());
+    map.start_rebalance_online(7).await.unwrap();
+    assert_eq!(map.shard_utilization().await, 0.0);
+}

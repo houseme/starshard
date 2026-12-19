@@ -624,3 +624,113 @@ mod asynchronous {
         );
     }
 }
+
+#[test]
+fn batches_match_a_sequential_model_across_layouts() {
+    for mode in [SnapshotMode::Clone, SnapshotMode::Cached, SnapshotMode::Cow] {
+        for (shards, count) in [(1, 128), (7, 511), (4096, 16)] {
+            let map = ShardedHashMap::with_snapshot_mode(shards, mode);
+            let mut model = std::collections::HashMap::new();
+            for round in 0..6 {
+                if round == 2 {
+                    map.start_rebalance_online(13).unwrap();
+                } else if round == 4 {
+                    map.advance_rebalance(shards);
+                }
+                let entries =
+                    (0..count).map(|i| ((i * 7 + round) % (count / 2), round * count + i));
+                let inserted = entries
+                    .clone()
+                    .filter(|&(k, v)| model.insert(k, v).is_none())
+                    .count();
+                assert_eq!(map.batch_insert(entries), inserted);
+                let keys: Vec<_> = (0..count)
+                    .map(|i| (i * 3 + round) % (count / 2 + 3))
+                    .collect();
+                let expected: Vec<_> = keys.iter().map(|k| model.get(k).copied()).collect();
+                assert_eq!(map.batch_get(&keys), expected);
+                let old = map.snapshot_view();
+                assert_eq!(old.len(), model.len());
+                let removed = keys.iter().filter(|k| model.remove(*k).is_some()).count();
+                assert_eq!(map.batch_remove(keys), removed);
+                assert_eq!(map.len(), model.len());
+                assert_eq!(
+                    map.iter().collect::<std::collections::HashMap<_, _>>(),
+                    model
+                );
+                assert_eq!(old.len(), removed + model.len());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_batches_match_sync_for_sparse_and_dense_inputs() {
+    let sync = ShardedHashMap::with_snapshot_mode(67, SnapshotMode::Cow);
+    let map = starshard::AsyncShardedHashMap::with_snapshot_mode(67, SnapshotMode::Cow);
+    for count in [0, 1, 16, 67, 1024, 8192] {
+        let entries = (0..count).map(|i| (format!("key-{}", i % 113), i));
+        assert_eq!(
+            map.batch_insert(entries.clone()).await,
+            sync.batch_insert(entries)
+        );
+        let keys: Vec<_> = (0..count).map(|i| format!("key-{}", i % 121)).collect();
+        assert_eq!(map.batch_get(&keys).await, sync.batch_get(&keys));
+        assert_eq!(
+            map.batch_remove(keys.clone()).await,
+            sync.batch_remove(keys)
+        );
+        assert_eq!(map.len().await, sync.len());
+        #[cfg(feature = "lifecycle")]
+        {
+            let metrics = map.metrics_snapshot();
+            assert_eq!(metrics.hits, sync.metrics_snapshot().hits);
+            assert_eq!(metrics.misses, sync.metrics_snapshot().misses);
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn migration_batch_reads_mix_cold_active_and_drained_source_slots() {
+    let sync = ShardedHashMap::with_shards_and_hasher(7, Identity::default());
+    let map = starshard::AsyncShardedHashMap::with_shards_and_hasher(7, Identity::default());
+    let entries = || (0..257_u64).map(|k| (k, k));
+    sync.batch_insert(entries());
+    map.batch_insert(entries()).await;
+    sync.start_rebalance_online(521).unwrap();
+    map.start_rebalance_online(521).await.unwrap();
+    assert_eq!(sync.advance_rebalance(2), 2);
+    assert_eq!(map.advance_rebalance(2).await, 2);
+    // An active hit, a previous hit with a populated destination, a cold
+    // fallback, and misses in both generations, repeated across chunk edges.
+    sync.insert(523, 900);
+    map.insert(523, 900).await;
+    let keys: Vec<_> = [0, 1, 523, 2, 3, 259, 260, 2]
+        .into_iter()
+        .cycle()
+        .take(259)
+        .collect();
+    let expected: Vec<_> = keys
+        .iter()
+        .map(|&k| match k {
+            0..=256 => Some(k),
+            523 => Some(900),
+            _ => None,
+        })
+        .collect();
+    #[cfg(feature = "lifecycle")]
+    {
+        sync.reset_metrics();
+        map.reset_metrics();
+    }
+    assert_eq!(sync.batch_get(&keys), expected);
+    assert_eq!(map.batch_get(&keys).await, expected);
+    #[cfg(feature = "lifecycle")]
+    for stats in [sync.metrics_snapshot(), map.metrics_snapshot()] {
+        assert_eq!(stats.total_gets as usize, keys.len());
+        assert_eq!(stats.hits as usize, expected.iter().flatten().count());
+        assert_eq!(stats.misses + stats.hits, stats.total_gets);
+    }
+}

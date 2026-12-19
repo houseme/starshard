@@ -1,6 +1,6 @@
 //! Bounded migration and supervised Tokio execution.
 use super::*;
-use crate::rebalance::{BatchTimer, WorkerControl, WorkerLease, elapsed_ns, move_one};
+use crate::rebalance::{BatchTimer, MigrationBatch, WorkerControl, WorkerLease, elapsed_ns};
 use std::time::Instant;
 
 impl<K, V, S> AsyncShardedHashMap<K, V, S>
@@ -86,9 +86,7 @@ where
         expected: Option<u64>,
         control: Option<&WorkerControl>,
     ) -> RebalanceBatchReport {
-        let mut work_keys = Vec::new();
-        let mut loaded_index = None;
-        let mut retired_entries = Vec::new();
+        let mut batch = MigrationBatch::new();
         let mut retired_sources = Vec::new();
         let _rebalance = self.rebalance_lock.lock().await;
         let _routing = self.routing_lock.write().await;
@@ -106,96 +104,58 @@ where
             return report;
         }
         let timer = BatchTimer::new(&self.rebalance_tracker, telemetry.generation, pause_ns);
-        // Both directory guards are acquired before any destructive commit.
+        // Routing is exclusive for the batch. The directory and source
+        // cursor cannot change except through the commits below.
         let mut active = self.shards.write().await;
         let mut previous = self.previous_shards.write().await;
+        let reserve = telemetry
+            .initial_entries
+            .div_ceil(telemetry.to_shards)
+            .max(1);
         while report.completed_shards < max_shards && report.moved_entries < max_entries {
             if control.is_some_and(WorkerControl::cancelled) {
                 break;
             }
-            let index = self.rebalance_tracker.snapshot().moved_shards;
-            let source = previous
-                .as_ref()
-                .and_then(|slots| slots.get(index))
-                .and_then(Clone::clone);
-            if loaded_index != Some(index) {
-                if let Some(source) = source.as_ref() {
-                    let source = source.read().await;
-                    for key in source.keys().take(max_entries - report.moved_entries) {
-                        work_keys.push(key.clone());
-                        if pause_ns != 0 && elapsed_ns(timer.started) >= pause_ns {
-                            break;
-                        }
-                    }
-                }
-                // Allocate retirement storage once for the prepared keys,
-                // before committing any entry from this source batch.
-                retired_entries.reserve(work_keys.len());
-                loaded_index = Some(index);
+            let index = telemetry.completed_shards + report.completed_shards;
+            let slot = &mut previous.as_mut().expect("migration has a source directory")[index];
+            if batch.pending.is_empty()
+                && let Some(source) = slot.as_ref()
+            {
+                let source = source.read().await;
+                batch.prepare(&source, max_entries - report.moved_entries, &timer);
             }
-            let key = work_keys.pop();
-            if let (Some(source), Some(key)) = (source, key) {
-                let target_index = self.shard_index(&key);
-                let target = active[target_index]
+            let empty = if let (Some(source), Some(key)) = (slot.as_ref(), batch.pending.last()) {
+                let target = active[self.shard_index(self.hasher.hash_one(key))]
                     .get_or_insert_with(|| {
                         Arc::new(TokioRwLock::new(ShardData::new(
                             HashMap::with_hasher(self.hasher.clone()),
                             self.snapshot_mode,
                         )))
-                    })
-                    .clone();
-                let mut target = target.write_owned().await;
-                let mut source = source.write_owned().await;
-                let target_map = &mut **target;
-                let source_map = &mut **source;
-                // Reserve empty targets before detaching any source entry.
-                // No resident Hash or value Clone is needed for this reservation.
-                if target_map.capacity() == 0 {
-                    target_map.reserve(
-                        telemetry
-                            .initial_entries
-                            .div_ceil(telemetry.to_shards)
-                            .max(1),
-                    );
-                }
-                retired_entries.push(move_one(target_map, source_map, key));
+                    });
+                let mut target = target.write().await;
+                let mut source = source.write().await;
+                batch.move_one(&mut target, &mut source, reserve);
                 self.rebalance_tracker.moved();
                 report.moved_entries += 1;
-            }
-            // No source detachment precedes an await. Empty-source observation
-            // can suspend safely: all entries are still represented in one map.
-            let empty = if let Some(source) = previous
-                .as_ref()
-                .and_then(|slots| slots.get(index))
-                .and_then(|slot| slot.as_ref())
-            {
-                source.read().await.is_empty()
+                source.is_empty()
             } else {
                 true
             };
             if empty {
-                retired_sources.reserve(1);
-                if let Some(source) = previous
-                    .as_mut()
-                    .and_then(|slots| slots.get_mut(index))
-                    .and_then(Option::take)
-                {
+                if let Some(source) = slot.take() {
                     retired_sources.push(source);
                 }
                 self.rebalance_tracker.step();
                 report.completed_shards += 1;
+                if index + 1 == telemetry.total_shards {
+                    *previous = None;
+                    self.previous_shard_count.store(0, Ordering::Relaxed);
+                    self.rebalance_tracker.finish();
+                    report.complete = true;
+                    break;
+                }
             }
-            let status = self.rebalance_tracker.snapshot();
-            if status.moved_shards == status.total_shards {
-                *previous = None;
-                self.previous_shard_count.store(0, Ordering::Relaxed);
-                self.rebalance_tracker.finish();
-                report.complete = true;
-                break;
-            }
-            if (!empty && work_keys.is_empty())
-                || (pause_ns != 0 && elapsed_ns(timer.started) >= pause_ns)
-            {
+            if (!empty && batch.pending.is_empty()) || timer.expired() {
                 report.budget_exhausted = true;
                 break;
             }
@@ -216,8 +176,7 @@ where
         drop(_routing);
         drop(_rebalance);
         drop(retired_sources);
-        drop(retired_entries);
-        drop(work_keys);
+        drop(batch);
         report
     }
     /// Start a supervised Tokio task. A runtime must be entered; no implicit

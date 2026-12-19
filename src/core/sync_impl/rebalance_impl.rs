@@ -1,6 +1,6 @@
 //! Bounded migration and supervised background execution.
 use super::*;
-use crate::rebalance::{BatchTimer, WorkerControl, WorkerLease, elapsed_ns, move_one};
+use crate::rebalance::{BatchTimer, MigrationBatch, WorkerControl, WorkerLease, elapsed_ns};
 use std::time::Instant;
 
 impl<K, V, S> ShardedHashMap<K, V, S>
@@ -78,9 +78,7 @@ where
         expected: Option<u64>,
         control: Option<&WorkerControl>,
     ) -> RebalanceBatchReport {
-        let mut work_keys = Vec::new();
-        let mut loaded_index = None;
-        let mut retired_entries = Vec::new();
+        let mut batch = MigrationBatch::new();
         let mut retired_sources = Vec::new();
         let _routing = std_write_guard(&self.routing_lock, "routing_rebalance");
         let telemetry = self.rebalance_tracker.telemetry();
@@ -97,83 +95,58 @@ where
             return report;
         }
         let timer = BatchTimer::new(&self.rebalance_tracker, telemetry.generation, pause_ns);
+        // Routing is exclusive for the batch. The directory and source
+        // cursor cannot change except through the commits below.
+        let mut active = std_write_guard(&self.shards, "migration_targets");
+        let mut previous = std_write_guard(&self.previous_shards, "migration_sources");
+        let reserve = telemetry
+            .initial_entries
+            .div_ceil(telemetry.to_shards)
+            .max(1);
         while report.completed_shards < max_shards && report.moved_entries < max_entries {
             if control.is_some_and(WorkerControl::cancelled) {
                 break;
             }
-            let index = self.rebalance_tracker.snapshot().moved_shards;
-            let source = std_read_guard(&self.previous_shards, "migration_source_directory")
-                .as_ref()
-                .and_then(|slots| slots.get(index))
-                .and_then(Clone::clone);
-            if loaded_index != Some(index) {
-                if let Some(source) = source.as_ref() {
-                    let source = std_read_guard(source, "migration_keys");
-                    for key in source.keys().take(max_entries - report.moved_entries) {
-                        work_keys.push(key.clone());
-                        if pause_ns != 0 && elapsed_ns(timer.started) >= pause_ns {
-                            break;
-                        }
-                    }
-                }
-                // Allocate retirement storage once for the prepared keys,
-                // before committing any entry from this source batch.
-                retired_entries.reserve(work_keys.len());
-                loaded_index = Some(index);
+            let index = telemetry.completed_shards + report.completed_shards;
+            let slot = &mut previous.as_mut().expect("migration has a source directory")[index];
+            if batch.pending.is_empty()
+                && let Some(source) = slot.as_ref()
+            {
+                let source = std_read_guard(source, "migration_keys");
+                batch.prepare(&source, max_entries - report.moved_entries, &timer);
             }
-            let key = work_keys.pop();
-            if let (Some(source), Some(key)) = (source, key) {
-                let target_index = self.shard_index(&key);
-                let target = self.get_or_init_shard(target_index);
-                let mut target = std_write_guard(&target, "migration_target");
-                let mut source = std_write_guard(&source, "migration_source");
-                // Resolve COW clones before detaching data; move_one prepares
-                // destination growth and hashing before its synchronous commit.
-                let target_map = &mut **target;
-                let source_map = &mut **source;
-                // Empty targets can reserve without hashing resident keys.
-                // Uniform routing avoids repeated growth copies; skewed or
-                // already populated targets still use move_one's safe fallback.
-                if target_map.capacity() == 0 {
-                    target_map.reserve(
-                        telemetry
-                            .initial_entries
-                            .div_ceil(telemetry.to_shards)
-                            .max(1),
-                    );
-                }
-                retired_entries.push(move_one(target_map, source_map, key));
+            let empty = if let (Some(source), Some(key)) = (slot.as_ref(), batch.pending.last()) {
+                let target = active[self.shard_index(self.hasher.hash_one(key))]
+                    .get_or_insert_with(|| {
+                        Arc::new(StdRwLock::new(ShardData::new(
+                            HashMap::with_hasher(self.hasher.clone()),
+                            self.snapshot_mode,
+                        )))
+                    });
+                let mut target = std_write_guard(target, "migration_target");
+                let mut source = std_write_guard(source, "migration_source");
+                batch.move_one(&mut target, &mut source, reserve);
                 self.rebalance_tracker.moved();
                 report.moved_entries += 1;
-            }
-            let empty = std_read_guard(&self.previous_shards, "migration_empty_directory")
-                .as_ref()
-                .and_then(|slots| slots.get(index))
-                .and_then(|slot| slot.as_ref())
-                .is_none_or(|source| std_read_guard(source, "migration_empty").is_empty());
+                source.is_empty()
+            } else {
+                true
+            };
             if empty {
-                retired_sources.reserve(1);
-                if let Some(source) = std_write_guard(&self.previous_shards, "migration_remove")
-                    .as_mut()
-                    .and_then(|slots| slots.get_mut(index))
-                    .and_then(Option::take)
-                {
+                if let Some(source) = slot.take() {
                     retired_sources.push(source);
                 }
                 self.rebalance_tracker.step();
                 report.completed_shards += 1;
+                if index + 1 == telemetry.total_shards {
+                    *previous = None;
+                    self.previous_shard_count.store(0, Ordering::Relaxed);
+                    self.rebalance_tracker.finish();
+                    report.complete = true;
+                    break;
+                }
             }
-            let status = self.rebalance_tracker.snapshot();
-            if status.moved_shards == status.total_shards {
-                *std_write_guard(&self.previous_shards, "migration_finish") = None;
-                self.previous_shard_count.store(0, Ordering::Relaxed);
-                self.rebalance_tracker.finish();
-                report.complete = true;
-                break;
-            }
-            if (!empty && work_keys.is_empty())
-                || (pause_ns != 0 && elapsed_ns(timer.started) >= pause_ns)
-            {
+            if (!empty && batch.pending.is_empty()) || timer.expired() {
                 report.budget_exhausted = true;
                 break;
             }
@@ -188,11 +161,12 @@ where
             budget_exhausted = report.budget_exhausted,
             "rebalance batch committed"
         );
+        drop(previous);
+        drop(active);
         drop(timer);
         drop(_routing);
         drop(retired_sources);
-        drop(retired_entries);
-        drop(work_keys);
+        drop(batch);
         report
     }
     /// Spawn one supervised worker for the current/new migration. Dropping the

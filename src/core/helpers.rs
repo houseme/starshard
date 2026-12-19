@@ -1,8 +1,4 @@
-//! Shared helper utilities for shard-count normalization, validation, and
-//! poison-recovery lock acquisition.
-//!
-//! All functions in this module are `pub(crate)` and marked `#[inline]` to
-//! keep overhead minimal on hot paths.
+//! Shared routing, batch grouping, validation and poison recovery.
 
 use super::*;
 
@@ -39,6 +35,59 @@ pub(crate) fn std_write_guard<'a, T>(
             poisoned.into_inner()
         }
     }
+}
+
+/// Release directory guards periodically so a long migration read batch
+/// does not keep a queued cold-shard initializer waiting for every key.
+pub(crate) const MIGRATION_READ_CHUNK: usize = 64;
+
+/// Group already materialized inputs under pinned routing, preserving order
+/// within each shard. Sparse requests must not allocate a whole directory.
+#[inline]
+pub(crate) fn group_by_shard<T>(
+    items: impl ExactSizeIterator<Item = T>,
+    count: usize,
+    hash: impl Fn(&T) -> u64,
+) -> impl Iterator<Item = (usize, Vec<T>)> {
+    let mut dense = Vec::new();
+    let mut sparse = HashMap::with_hasher(FxBuildHasher);
+    let index = |item: &T| (hash(item) % count as u64) as usize;
+    if items.len() >= count {
+        dense.resize_with(count, Vec::new);
+        let average = items.len() / count;
+        for item in items {
+            let bucket = &mut dense[index(&item)];
+            if bucket.is_empty() {
+                bucket.reserve_exact(average);
+            }
+            bucket.push(item);
+        }
+    } else {
+        sparse.reserve(items.len());
+        for item in items {
+            sparse
+                .entry(index(&item))
+                .or_insert_with(Vec::new)
+                .push(item);
+        }
+    }
+    dense
+        .into_iter()
+        .enumerate()
+        .filter(|(_, items)| !items.is_empty())
+        .chain(sparse)
+}
+
+/// Lock each touched shard exactly once, in directory order.
+#[cfg(feature = "advanced")]
+pub(crate) fn transaction_indices(hashes: &[u64], count: usize) -> Vec<usize> {
+    let mut indices: Vec<_> = hashes
+        .iter()
+        .map(|hash| (hash % count as u64) as usize)
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
 }
 
 /// Normalizes a shard count: returns [`DEFAULT_SHARDS`] when `shard_count` is zero.

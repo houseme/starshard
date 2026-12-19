@@ -8,137 +8,182 @@
 
 English | [简体中文](README_CN.md)
 
-Starshard is a high-performance, lazily sharded concurrent `HashMap` for Rust.
+Starshard is a concurrent Rust hash map with synchronous and Tokio APIs. It allocates shards on demand, supports atomic per-key updates and captures consistent snapshots while the shard layout changes.
 
-It is designed for real production workloads where you need:
-- predictable lock behavior,
-- lower write contention than a single global lock,
-- optional async parity,
-- and explicit control over rebalance and snapshot trade-offs.
+**2.5.0** reduces work during online resizing, avoids allocating empty shards for conditional misses and protects bulk removals from a failed copy-on-write preparation. See the [changelog](CHANGELOG.md) and [upgrade guide](MIGRATION-1X-TO-2X.md).
 
-## Status
+[Getting started](#getting-started) · [Operations](#operations) · [Snapshots](#snapshots) · [Resizing](#resizing) · [Eviction](#capacity-eviction) · [Stress tests](#reproducible-stress-runs)
 
-Current crate version: `2.4.2`. Release changes are listed in [CHANGELOG.md](CHANGELOG.md#242---2026-12-02).
+## Getting started
 
-`2.4.2` adds opt-in capacity eviction, shard-level copy-on-write snapshots, and supervised rebalancing. See the changelog for configuration boundaries and performance trade-offs.
-
-Roadmap capabilities shipped through `v2.4.0`:
-- Adaptive shard expansion and rebalance (stop-the-world + online incremental).
-- Snapshot modes (`Clone`, `Cached`, `Cow`) with epoch-based cache invalidation.
-- Patch-level dependency hygiene: the `async` feature no longer forces Tokio's multi-thread runtime.
-- Entry-style and get-or-create APIs for atomic per-key initialization in sync and async maps.
-- Migration-safe conditional operations, CAS, transactions, and complete snapshots of both shard generations.
-- Shared snapshot handles and borrowed-key reads, with rebuilds that allow ordinary readers to progress.
-- Per-shard batch metadata publication and primary-inclusive, bounded, ordered replication.
-
-Upgrading from 2.3.x: snapshot versions now identify committed data, and invalid replication topologies are rejected. Review the [2.4 upgrade notes](MIGRATION-1X-TO-2X.md#45-upgrading-from-23x-to-240) before using advanced APIs. Performance improvements are supported by operation/allocation counts; workload-specific throughput and p99 still require measurement.
-
-## Installation
+For the 2.5.0 release, use this dependency. When testing an unpublished checkout, use a local `path` dependency instead of the registry version.
 
 ```toml
 [dependencies]
-starshard = { version = "2.4.2", features = ["async", "rayon", "serde", "lifecycle", "advanced"] }
-# minimal:
-# starshard = "2.4.2"
+starshard = "2.5.0"
 ```
-
-## 5-Minute Path
-
-1. Start with default sync map: `ShardedHashMap::new(64)`.
-2. If you are in Tokio runtime, switch to `AsyncShardedHashMap`.
-3. If snapshots are frequent, try `SnapshotMode::Cached` first, then `SnapshotMode::Cow`.
-4. If shard count is user-driven or external-input-driven, use strict constructors (`try_with_*`).
-
-Migration guide:
-- [1.x to 2.x Usage Differences](MIGRATION-1X-TO-2X.md)
-
-## Feature Flags
-
-| Feature | What you get | Typical use |
-|---|---|---|
-| `async` | `AsyncShardedHashMap` (Tokio `RwLock`) | async services and workers |
-| `rayon` | large sync snapshots; parallel `IterBuilder` filtering with `lifecycle` | large scans and expensive predicates |
-| `serde` | sync serialize/deserialize + async serializable snapshot helper | persistence/export |
-| `lifecycle` | capacity policies/workers, operation metrics, `drain`, introspection | bounded caches and maintenance |
-| `advanced` | transaction/CAS/replication/diagnostic APIs | advanced concurrency and control planes |
-
-## Quick Start (Sync)
 
 ```rust
 use starshard::ShardedHashMap;
 
-let m: ShardedHashMap<String, i32> = ShardedHashMap::new(64);
-m.insert("k1".into(), 10);
-assert_eq!(m.get_borrowed("k1"), Some(10));
-assert_eq!(m.len(), 1);
+let counters = ShardedHashMap::<String, u64>::new(64);
+let key = String::from("requests");
+assert_eq!(counters.get_or_insert_with(key.clone(), || 0), 0);
+counters.compute_if_present(&key, |n| Some(*n + 1));
+assert_eq!(counters.get_borrowed("requests"), Some(1));
+assert_eq!(counters.read_with("requests", |n| *n > 0), Some(true));
 ```
 
-## Quick Start (Async)
+Cloning the map shares the same data and locks. `get` clones the value. `read_with` lets you compute a result from a borrowed value under the shard read lock. A stored `String` key accepts `&str` queries through `get_borrowed`, `contains_borrowed` and `remove_borrowed`.
+
+### Tokio
+
+Add Tokio directly for the runtime and macros. This configuration also enables timed capacity maintenance.
+
+```toml
+[dependencies]
+starshard = { version = "2.5.0", features = ["async", "lifecycle"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+```
 
 ```rust
-#[cfg(feature = "async")]
-#[tokio::main]
-async fn main() {
-    use starshard::AsyncShardedHashMap;
+use starshard::AsyncShardedHashMap;
 
-    let m: AsyncShardedHashMap<String, i32> = AsyncShardedHashMap::new(64);
-    m.insert("k1".into(), 10).await;
-    assert_eq!(m.get_borrowed("k1").await, Some(10));
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let map = AsyncShardedHashMap::new(16);
+    let added = map.batch_insert([(1, 10), (2, 20), (1, 30)]).await;
+    assert_eq!(added, 2);
+    assert_eq!(map.batch_get(&[1, 3, 1]).await, vec![Some(30), None, Some(30)]);
+    assert_eq!(map.batch_remove([1, 1]).await, 1);
 }
 ```
 
-## Common Operations (Cheat Sheet)
+### Feature flags
 
-| Goal | Sync API | Async API |
-|---|---|---|
-| insert/update | `insert(k, v)` | `insert(k, v).await` |
-| read | `get(&k)` | `get(&k).await` |
-| borrowed-key read | `get_borrowed(q)` | `get_borrowed(q).await` |
-| delete | `remove(&k)` | `remove(&k).await` |
-| entry insert/update | `entry(k).or_insert_with(f)` | `entry(k).await.or_insert_with(f).await` |
-| get or insert | `get_or_insert_with(k, f)` | `get_or_insert_with(k, f).await` |
-| batch insert | `batch_insert(items)` | `batch_insert(items).await` |
-| batch read | `batch_get(&keys)` | `batch_get(&keys).await` |
-| conditional update | `compute_if_present(&k, f)` | `compute_if_present(&k, f).await` |
-| conditional insert | `compute_if_absent(k, f)` | `compute_if_absent(k, f).await` |
-| metrics/introspection | `shard_stats()` / `memory_stats()` | `shard_stats().await` / `memory_stats().await` |
+| Feature | Capabilities |
+| --- | --- |
+| `rayon` (default) | Parallel collection for large synchronous scans and parallel `IterBuilder` filtering with `lifecycle` |
+| `async` | `AsyncShardedHashMap` backed by Tokio read/write locks |
+| `serde` | Sync map serialization and deserialization, plus serializable snapshot views |
+| `lifecycle` | Operation metrics, allocation statistics, `drain`, capacity policies and maintenance workers |
+| `advanced` | Compare-and-swap, transactions, versioned snapshots and, with `async`, replicated writes |
+| `full` | All of the above |
 
-For borrowed keys, use `get_borrowed`, `contains_borrowed`, and `remove_borrowed` (for example, an `&str` query against `String` keys). Existing `get`, `contains`, and `remove` retain their `&K` signatures. Reads still return cloned values.
+For a minimal synchronous build, set `default-features = false`. The async API requires `'static` keys and values. Its access methods are asynchronous, while constructors, `shard_count()`, `rebalance_status()` and `rebalance_telemetry()` are synchronous.
 
-Entry-style insert/update:
+### Choosing a shard count
+
+`new(0)` selects 64 slots. Counts need not be powers of two. The default cap is 262,144. Infallible constructors clamp oversized requests. Use `try_with_shards_and_hasher` or `try_with_shards_and_hasher_capped` to return a `ShardCountError` instead. `with_shards_and_hasher_and_snapshot_mode` combines a custom hasher and a snapshot policy.
+
+`shard_utilization()` reads the fraction of initialized slots as a percentage without locking their data. `shard_stats()` also samples occupancy, empty shards and maximum load. Both describe the active generation. During resizing, `memory_stats()` includes both generations. Tune shard counts using key distribution and contention, since a single hot key still serializes writers.
+
+## Operations
+
+| Goal | Sync | Tokio |
+| --- | --- | --- |
+| Insert or replace | `insert(k, v)` | `insert(k, v).await` |
+| Read or check presence | `get(&k)`, `contains(&k)` | `get(&k).await`, `contains(&k).await` |
+| Delete | `remove(&k)` | `remove(&k).await` |
+| Initialize once if absent | `get_or_insert_with(k, f)` | `get_or_insert_with(k, f).await` |
+| Change or delete if present | `compute_if_present(&k, f)` | `compute_if_present(&k, f).await` |
+| Bulk write | `batch_insert(pairs)` | `batch_insert(pairs).await` |
+| Read in input order | `batch_get(&keys)` | `batch_get(&keys).await` |
+| Bulk delete | `batch_remove(keys)` | `batch_remove(keys).await` |
+| Capture a view | `snapshot_view()` | `snapshot_view().await` |
 
 ```rust
 use starshard::ShardedHashMap;
 
-let map: ShardedHashMap<String, usize> = ShardedHashMap::new(16);
-let value = map
-    .entry("read-version".to_string())
-    .and_modify(|count| *count += 1)
-    .or_insert_with(|| 1);
-assert_eq!(value, 1);
+let map = ShardedHashMap::new(8);
+map.entry("jobs").or_insert(0);
+map.entry("jobs").and_modify(|n| *n += 1);
+assert_eq!(map.get(&"jobs"), Some(1));
 ```
 
-Atomic get-or-create helper:
+- An entry variant records what existed when the handle was created. Each mutating method rechecks the key under lock. A chain of calls has no shared lock across methods.
+- `compute_if_absent` is an alias for get-or-create. The synchronous `compute_if_present` callback receives `&V` and the async one receives an owned clone. Returning `None` deletes the key.
+- User callbacks running under shard locks must avoid reentering the same map, including through a clone. Keep these callbacks short.
+- `batch_insert` counts new logical keys and the last value for a duplicate key wins. `batch_remove` counts successful deletions. `batch_get` preserves duplicates and returns `None` for each miss.
+- Stable layouts group work by shard. Batches can become visible in parts and cancellation can leave completed work in place. `len()` is an atomic counter that matches the stored key count once writes settle. For a single consistent read across keys, use a snapshot.
+
+## Snapshots
+
+| Mode | Capture cost and reuse |
+| --- | --- |
+| `Clone` (default) | Build fresh owned snapshots. `snapshot_view()` copies initialized shards. |
+| `Cached` | Reuse the materialized `shared_snapshot()` until a write. A view still copies shards. |
+| `Cow` | `snapshot_view()` shares shard allocations. A write copies a touched shard if a view retains it. |
 
 ```rust
-use starshard::ShardedHashMap;
+use starshard::{ShardedHashMap, SnapshotMode};
 
-let map: ShardedHashMap<String, Vec<u64>> = ShardedHashMap::new(16);
-let lane = map.get_or_insert_with("read-version".to_string(), Vec::new);
-assert!(lane.is_empty());
+let map = ShardedHashMap::with_snapshot_mode(8, SnapshotMode::Cow);
+map.insert(1, String::from("draft"));
+let before = map.snapshot_view();
+map.insert(1, String::from("ready"));
+
+assert_eq!(before.iter().next().unwrap().1, "draft");
+assert_eq!(map.get(&1).as_deref(), Some("ready"));
+assert_ne!(before.version(), map.snapshot_view().version());
 ```
 
-## Capacity Eviction (Unreleased)
+Capture locks the directories and reads shards in order across both generations. Writers may wait for this cut. A Cow view supports borrowed traversal after the locks have been released. Keeping old views alive retains their allocations. Before `clear` or `drain` removes entries, all required Cow copies are prepared. A panic while cloning leaves the contents and data version intact.
 
-`lifecycle` provides the new capacity maintenance and operation metrics. Functional regression checks have passed, and workload performance acceptance remains open.
+`shared_snapshot()` materializes an `Arc<Vec<(K, V)>>`. Cached and Cow hits validate the epoch without acquiring routing. `iter()` returns owned copies, as an iterator for sync and a vector for async. `keys()` and `values()` clone only the requested side. With `advanced`, `cow_snapshot()` also uses the materialized representation. Versions identify changes, and `snapshot_at_version` only returns a matching current version.
 
-Configure LRU/LFU with `EvictionConfig`, or select FIFO through the separate `CapacityPolicy` and `EvictionOptions` selector. Global `max_entries` and per-shard `max_items_per_shard` are mutually exclusive, and zero is a valid limit. Configuration is installed at construction and shared by map clones.
+With `serde`, a sync map serializes as an object with `shard_count` and `entries`. Deserialization rebuilds the hasher with `S::default()`. Serializing a `SnapshotView` or the async `async_snapshot_serializable().await` wrapper produces an array of key/value pairs. Capture the view first to serialize a Cow snapshot without cloning its entries.
 
-This example uses manual scheduling with post-mutation capacity enforcement and an estimator-based budget for live entries.
+## Resizing
+
+Choose the target shard count explicitly. `rebalance_to(target, RebalanceOptions::default())` stages the replacement under exclusive routing. With `background = true` it advances cooperatively and still waits for completion.
+
+### Manual online migration
 
 ```rust
-use std::collections::hash_map::RandomState;
+use starshard::{RebalanceOptions, ShardedHashMap};
+
+let map = ShardedHashMap::new(8);
+map.batch_insert((0..1_000).map(|k| (k, k)));
+map.start_rebalance_online(32).unwrap();
+let options = RebalanceOptions {
+    batch_size: 64,
+    max_pause_ns: 100_000,
+    ..Default::default()
+};
+while map.rebalance_status().state == "migrating" {
+    let batch = map.advance_rebalance_with_options(&options);
+    assert!(batch.moved_entries <= options.batch_size);
+}
+assert_eq!(map.len(), 1_000);
+assert_eq!(map.shard_count(), 32);
+```
+
+During migration, new writes target the active layout. Reads check active shards before falling back to previous shards. Ordinary `remove`, `remove_borrowed` and `batch_remove` delete from the generation holding the key, avoiding promotion and allocation of an empty destination. Batch reads hold directories for bounded groups of keys so cold-shard initialization can progress between groups.
+
+`advance_rebalance(n)` counts source slots. `advance_rebalance_with_options` limits entries with `batch_size` and checks `max_pause_ns` at safe boundaries. Zero disables the time cutoff. Lock waits, shard copies and user code can exceed a requested pause. Check `rebalance_telemetry()` for measured pauses and overruns.
+
+### Supervised workers
+
+```rust
+use starshard::{RebalanceOptions, ShardedHashMap};
+
+let map = ShardedHashMap::<u64, u64>::new(8);
+map.insert(1, 10);
+let handle = map.spawn_rebalance(32, RebalanceOptions::default()).unwrap();
+assert!(handle.join().unwrap().completed);
+assert_eq!(map.get(&1), Some(10));
+```
+
+`pause_rebalance()` and `resume_rebalance()` control advancement. A handle supports `cancel()` and `join()`. Dropping it requests cancellation. An async handle also aborts pending awaits. Entries remain reachable in both generations and a later worker or manual call can resume. Automatic load-based target selection is outside the current API.
+
+## Capacity eviction
+
+Enable `lifecycle`. Choose LRU or LFU with `EvictionConfig`, or FIFO with `EvictionOptions`. Configure either `max_entries` globally or `max_items_per_shard` for each active route. Zero is a valid limit. A weight budget can accompany either limit.
+
+```rust
 use starshard::{CapacityPolicy, EvictionConfig, EvictionOptions, ShardedHashMap, SnapshotMode};
+use std::collections::hash_map::RandomState;
 
 let options = EvictionOptions::new(EvictionConfig {
     max_entries: Some(2),
@@ -146,228 +191,94 @@ let options = EvictionOptions::new(EvictionConfig {
     ..EvictionConfig::default()
 })
 .with_policy(CapacityPolicy::Fifo)
-.with_memory_budget(1024, |key: &String, value: &Vec<u8>| key.len() + value.len());
-let map = ShardedHashMap::try_with_manual_eviction(
+.with_memory_budget(1024, |k: &String, v: &Vec<u8>| k.len() + v.len());
+
+let cache = ShardedHashMap::try_with_manual_eviction(
     4, RandomState::new(), SnapshotMode::Clone, options,
 ).unwrap();
-map.insert("first".into(), vec![1]);
-map.insert("second".into(), vec![2]);
-map.insert("third".into(), vec![3]);
-assert_eq!(map.len(), 2);
-assert_eq!(map.get_borrowed("first"), None);
+cache.insert("first".into(), vec![1]);
+cache.insert("second".into(), vec![2]);
+cache.insert("third".into(), vec![3]);
+assert_eq!(cache.len(), 2);
+assert_eq!(cache.get_borrowed("first"), None);
 ```
 
-The weight budget sums the estimator's per-entry values. The estimator runs inside the mutation's lock scope and must return stable weights for stable entry state. Cow view retention and allocator overhead require separate memory measurement. FIFO preserves insertion age across replacement, while LRU/LFU record logical accesses. Snapshot scans and physical migration preserve policy ranking.
+The estimator runs under lock and should give stable weights for unchanged entries. It excludes retained snapshots and allocator overhead. FIFO preserves insertion age on replacement. LRU and LFU use logical access history. Snapshot scans and migration preserve ranking.
 
-`background_enabled = true` starts a periodic worker in `try_with_eviction` / `try_with_eviction_options`. Sync maps use a thread. Async maps require an entered Tokio runtime with its time driver enabled. This example uses `async` + `lifecycle` and a direct Tokio dependency with `rt` and `time`.
+- **Scheduling.** `try_with_manual_eviction` requires `background_enabled = false`. Mutations still enforce limits. The sync manual constructor accepts borrowed data. Worker-capable constructors require `'static` data. `try_with_eviction` and `try_with_eviction_options` return startup errors, while `with_eviction` panics on failure.
+- **Workers.** With background maintenance enabled, the last external map clone owns the worker lifetime. Async startup requires an entered Tokio runtime with time enabled. `spawn_eviction_task()` starts an explicit worker with cancellation and join support. `eviction_worker_status()` reports its state.
+- **Recovery.** In-flight operations, cancellation, panics and resizing may leave pending maintenance. Inspect `eviction_runtime_stats()` and call `enforce_eviction_limits()` or wait for a mutation or tick. `evict(n)` and `evict_lru(n)` target a remaining count and return the number removed.
+- **Callbacks.** `set_evict_callback` runs synchronously after map and metadata locks are released. It may reenter the map. Callback panics are isolated and nested dispatch on the same thread is suppressed. `clear_evict_callback` removes the callback.
+- **Metrics.** `metrics_snapshot()` and `reset_metrics()` operate on shared per-element counters even without a policy. Counters are sampled individually. Check exact totals after writers stop.
+
+Constructors reject TTL, custom predicates and conflicting count limits. Capacity-managed maps reject replicated writes before applying them.
+
+## Transactions and replication
+
+Enable `advanced` for multi-key writes. Transactions acquire active shard locks in index order followed by previous-generation locks in index order.
 
 ```rust
-use std::time::Duration;
-use starshard::{AsyncShardedHashMap, EvictionConfig};
+use starshard::{ShardedHashMap, Transaction, TransactionResult};
 
-let runtime = tokio::runtime::Builder::new_current_thread()
-    .enable_time()
-    .build()
-    .unwrap();
-runtime.block_on(async {
-    let map = AsyncShardedHashMap::<u64, u64>::try_with_eviction(
-        4, EvictionConfig::auto_lru(2, Duration::from_secs(60)),
-    ).unwrap();
-    map.batch_insert([(1, 10), (2, 20), (3, 30)]).await;
-    assert!(map.len().await <= 2);
-});
+let map = ShardedHashMap::new(4);
+let mut txn = Transaction::new();
+txn.write("left", 7);
+txn.write("right", 7);
+assert!(matches!(map.execute_transaction(txn), TransactionResult::Committed(())));
+assert!(map.compare_and_swap(&"left", &7, 8).is_success());
 ```
 
-`try_with_manual_eviction` accepts `background_enabled=false` and borrowed sync keys/values. Worker-capable constructors require `'static` data. `with_eviction` panics on invalid configuration or startup failure, and the `try_*` constructors expose typed errors. `spawn_eviction_task()` explicitly starts one worker and returns a handle with `cancel()` and `join()` (`join().await` for async). Automatic constructors retain their handle in external ownership. Dropping the last external map clone stops periodic work. Cancellation preserves committed removals. `eviction_worker_status()` exposes progress and termination reasons.
+`Transaction::read` adds a participating key and returns no data. A panic can leave earlier operations committed. A failed CAS returns the current value, or the proposed value when the key is absent. `lock_profiles()` currently returns no timing samples.
 
-Completed mutations, explicit `enforce_eviction_limits()` calls and periodic ticks enforce the limits. Concurrent, cancelled, panicking or topology-changing operations can leave `pending` / `dirty` maintenance for a subsequent mutation or pass. The argument to `evict(target_count)` / `evict_lru(target_count)` specifies the desired remaining count, and the return value reports removals. Unconfigured maps return zero. Per-shard limits use active routing across both generations. Maintenance can wait on routing and data locks.
+With `async` and `advanced`, configure remote replicas via `try_with_replication`. Both replica count and quorum include the primary. Replicated writes apply locally first. A single timeout covers queueing, local application and fanout. Outstanding calls stay ordered across map clones. Errors or cancellation can leave applied writes in place. Ordinary reads and writes stay local. Replication requires Tokio time support and provides neither consensus nor quorum reads.
 
-`set_evict_callback` runs synchronously after removal, length/version updates, eviction counters and release of map/metadata locks. Callback panics are isolated. Nested callback dispatch on the same thread is suppressed and counted, while nested mutations still enforce capacity. A callback that continually reinserts entries can leave pending maintenance. `clear_evict_callback` removes the shared callback.
+## Benchmarks
 
-Enabling `lifecycle` activates per-element operation counters on ordinary maps too, with atomic-counter overhead. `metrics_snapshot()` / `reset_metrics()` cover logical queries and mutations, with a separate capacity-eviction counter. Concurrent snapshots and resets sample counters independently, so exact accounting checks require quiescence. `eviction_runtime_stats()` also exposes pending repair, estimated weight, maintenance duration and callback diagnostics.
-
-Capacity constructors return typed errors for `TimeToLive`, `Custom` and a populated `ttl`. Expiry remains tracked under roadmap F. Configured capacity maps return `ReplicaError::Rejected` from `insert_replicated` / `remove_replicated`. Ordinary local mutations are available for cache writes.
-
-## Constructor Strategy
-
-Choose by strictness and control level:
-
-- Backward-compatible clamping:
-  - `with_shards_and_hasher(...)`
-  - `with_shards_and_hasher_capped(...)`
-- Strict validation (returns `ShardCountError`):
-  - `try_with_shards_and_hasher(...)`
-  - `try_with_shards_and_hasher_capped(...)`
-- Snapshot mode aware:
-  - `with_snapshot_mode(...)`
-  - `with_shards_and_hasher_and_snapshot_mode(...)`
-  - `with_shards_and_hasher_capped_and_snapshot_mode(...)`
-
-## Adaptive Rebalance (`v2.2.1`)
-
-### Stop-the-world rebalance
-
-```rust
-use starshard::{RebalanceOptions, ShardedHashMap};
-
-let m: ShardedHashMap<String, i32> = ShardedHashMap::new(8);
-let report = m.rebalance_to(32, RebalanceOptions::default()).unwrap();
-assert_eq!(report.from_shards, 8);
-assert_eq!(report.to_shards, 32);
-```
-
-### Online incremental rebalance
-
-```rust
-use starshard::ShardedHashMap;
-
-let m: ShardedHashMap<String, i32> = ShardedHashMap::new(8);
-m.start_rebalance_online(32).unwrap();
-
-while m.rebalance_status().state == "migrating" {
-    m.advance_rebalance(2);
-}
-
-assert_eq!(m.rebalance_status().state, "idle");
-```
-
-Semantics:
-- writes route to active shards immediately,
-- reads fall back to previous shards while migration is in progress,
-- migration is finalized when `advance_rebalance(...)` drains all source shards,
-- each advance call pauses map operations while moving up to the requested number of source shards; large source shards can still cause long pauses. This is not a time or entry-count budget.
-
-### Budgeted batches and supervised workers
-
-`advance_rebalance_with_options(&options)` limits entries moved per batch using `batch_size`, and checks `max_pause_ns` at safe commit boundaries. User Hash/Clone, shard copying, and lock waits can exceed that budget. `rebalance_telemetry()` reports measured intervals and overruns.
-
-```rust
-use starshard::{RebalanceOptions, ShardedHashMap};
-
-let map = ShardedHashMap::<u64, u64>::new(8);
-map.batch_insert((0..1_000).map(|key| (key, key)));
-let worker = map.spawn_rebalance(32, RebalanceOptions {
-    background: true,
-    batch_size: 64,
-    max_pause_ns: 100_000,
-}).unwrap();
-assert!(worker.join().unwrap().completed);
-```
-
-`pause_rebalance()` pauses at a batch boundary, and `resume_rebalance()` resumes. Worker handles support `cancel()` and `join()`, and request cancellation when dropped. Already moved entries remain reachable. Resume with manual advancement or a new worker. Async counterparts use `.await`, and dropping an async handle also aborts pending awaits.
-
-`rebalance_to()` returns after completion. Setting `background = true` selects cooperative entry batches. Use `spawn_rebalance()` to obtain a supervised worker handle. Workers reduce subsequent batch sizes after budget overruns. Load-triggered automatic scaling remains in roadmap G.
-
-## Snapshot Modes (`v2.2.1`)
-
-`SnapshotMode` lets you pick snapshot behavior per workload:
-
-- `Clone`: rebuild snapshot entries on each request (default).
-- `Cached`: reuse a versioned, shared whole-map snapshot until the next write.
-- `Cow`: stores immutable shard allocations behind shared handles. `snapshot_view()` captures shard handles without cloning keys or values. A write copies a touched shard while a view still retains it.
-
-Valid `shared_snapshot()` cache hits validate the data epoch under a short cache lock. Missing snapshots use a builder gate and ordered shard read locks to capture a consistent view. Cow materializes owned entries after releasing map locks. Clone/Cached materialize entries while holding shard read locks. Async cache reads preserve Tokio's cooperative task budget.
-
-`snapshot_view()` returns a `SnapshotView` with borrowed iteration, a data version, and the active shard count captured together. Cow views retain shard allocations, so memory usage depends on retained versions and subsequent writes. Releasing a view allows its old allocations to be reclaimed. In Clone/Cached modes, this API copies initialized shards when capturing a view.
-
-`iter()` returns owned entries. `shared_snapshot()` returns a materialized `Arc<Vec<(K, V)>>` and caches it in Cached/Cow modes. With `advanced`, `cow_snapshot()` wraps that materialized representation and its version. These APIs copy entries when materializing a fresh snapshot. Use `snapshot_view()` with Cow for capture and traversal that borrow the shard entries.
-
-```rust
-use starshard::{ShardedHashMap, SnapshotMode};
-
-let clone_map: ShardedHashMap<String, i32> =
-    ShardedHashMap::with_snapshot_mode(64, SnapshotMode::Clone);
-let cached_map: ShardedHashMap<String, i32> =
-    ShardedHashMap::with_snapshot_mode(64, SnapshotMode::Cached);
-let cow_map: ShardedHashMap<String, i32> =
-    ShardedHashMap::with_snapshot_mode(64, SnapshotMode::Cow);
-```
-
-### Mode selection guide
-
-| Workload profile | Recommended mode |
-|---|---|
-| high write + low snapshot frequency | `Clone` |
-| medium write + medium snapshot frequency | `Cached` |
-| frequent borrowed snapshots or serialization | `Cow` with `snapshot_view()` |
-| repeated materialized snapshots between writes | `Cached` with `shared_snapshot()` |
-
-## Consistency Model
-
-- Per-shard operations are linearizable for that shard.
-- Snapshot rebuilding retains directory and ordered shard read locks, producing a stable view of both active and previous shards once all guards are held. Ordinary reads can proceed subject to lock fairness; queued writers or cold-shard initialization can still delay later readers. A matching immutable cache is returned without routing access; its data and epoch are captured together.
-- During online rebalance, active-first + previous-fallback keeps key reachability.
-- Transactions acquire participating shard write locks in a fixed order. They are pessimistic transactions; read/write sets are not an MVCC conflict detector. Callbacks invoked by locked operations must not reenter the same map. Eviction notifications run after lock release and follow the separate reentrancy rules above.
-- If user code panics during a transaction, already-applied operations are not rolled back; length and cached-snapshot metadata track the actual stored contents.
-
-## Performance Notes
-
-- Use the contention benchmarks to choose a shard count for your thread count and key distribution.
-- Lazy shard allocation keeps memory proportional to touched shards.
-- `IterBuilder::parallel(true)` uses Rayon for filtering at least 1024 inputs when enabled. This initial cutoff is not a measured optimum. Filtering precedes the result limit and preserves input order; filter calls can run concurrently, while `for_each` callbacks remain sequential. Small inputs and builds without `rayon` use sequential filtering.
-- Use `get_or_insert_with` or `entry(...).or_insert_with(...)` for atomic get-or-create paths instead of external check-then-insert locks.
-- For snapshot-heavy services, test `Cached` and `Cow` with your real key distribution.
-- Stable-layout batches publish length and version changes once per touched shard, including during unwinding. Snapshot versions are change tokens, not per-operation counters.
-
-## Serde Semantics
-
-- Sync map supports direct `Serialize` / `Deserialize`.
-- Hasher state is not persisted; rebuild uses `S::default()`.
-- Async map uses `async_snapshot_serializable().await` for serialization. Sync serialization and the async wrapper stream borrowed entries from a captured view. Cow capture and serialization avoid cloning keys and values. The existing object/array formats are retained.
-
-## Examples and Benchmarks
-
-Examples:
-- `examples/v210_rebalance.rs`
-- `examples/snapshot_mode_clone_demo.rs`
-- `examples/snapshot_mode_cached_demo.rs`
-- `examples/snapshot_mode_cow_demo.rs`
-- `examples/mixed_workload_snapshot_tradeoff_demo.rs`
-
-Benchmark entry:
-- `benches/bench_main.rs`
-
-The benchmark suite pre-generates keys and reuses contention workers. Timed contention batches include barrier synchronization, amortized over 1000 operations per worker. It samples 1/2/4/8/16 threads, a 90% hot-key distribution, 16-byte/4-KiB values, 10%/50% writes, and all snapshot modes without running the full Cartesian product. Owned iteration and shared snapshot handles are measured separately.
+Run from a checkout. Criterion measures batch timing and throughput. `migration_access` isolates reads and deletes against the previous generation. The contention benchmarks use persistent workers. Additional filters include `concurrent_read_paths`, `concurrent_cached_snapshot`, `snapshot_modes` and `shared_snapshot`.
 
 ```bash
-cargo bench --bench bench_main -- concurrent_mixed
-cargo bench --bench bench_main -- snapshot_modes
-cargo bench --bench bench_main -- shared_snapshot
-cargo bench --bench bench_main -- concurrent_read_paths
-cargo bench --bench bench_main -- concurrent_cached_snapshot
-cargo bench --all-features --bench bench_main -- snapshot_rebuild
-cargo bench --all-features --bench bench_main -- batch_mutations
+cargo bench --locked --bench bench_main -- concurrent_mixed
+cargo bench --locked --features async --bench bench_main -- batch_reads
+cargo bench --locked --features async --bench bench_main -- batch_mutations
+cargo bench --locked --features async --bench bench_main -- migration_access
+cargo bench --locked --all-features --bench bench_main -- snapshot_rebuild
 ```
 
-Criterion reports batch timing and throughput here. These benchmarks do not measure individual-operation p99 latency, allocations, peak memory, or migration pause bounds; those require separate workload instrumentation.
+### Reproducible stress runs
+
+The first three examples take workers, operations per worker, key count, shard count, hot-key percentage and seed. They prefill the map and select operations independently of keys with 80% reads, 10% inserts and 10% removes. The hot percentage selects key zero directly. The remaining requests sample the whole key space. The seed reproduces each worker's schedule, while execution order can vary.
+
+```bash
+cargo run --locked --release --example stress_test -- 8 100000 10000 64 0 42
+cargo run --locked --release --features async --example stress_test_async -- 8 100000 10000 64 0 42
+cargo run --locked --release --example stress_test_mixed -- 16 50000 100 16 90 42
+cargo run --locked --release --features advanced --example stress_test_transaction
+```
+
+Each mixed run checks returned values, successful insertions and deletions, final length and snapshot uniqueness. JSON throughput includes request generation and in-loop checks. Latency samples cover up to 4,096 calls per worker and include clock overhead. The transaction example checks paired updates during concurrent resizing with opposing write orders.
+
+### Migration diagnostics
+
+The final argument sets the pause budget in nanoseconds. Zero gives repeatable batches of up to 128 entries. Omit it for this driver's 50,000 ns cutoff.
+
+```bash
+cargo run --locked --release --features async --example roadmap_ab_bench -- migration sync 16384 1 7 cow 0
+cargo run --locked --release --features async --example roadmap_ab_bench -- migration async 16384 1 7 cow 0
+```
+
+The driver collects allocation and clone counts in a separate pass. Requested bytes do not measure peak memory. Use identical options and inputs on an idle machine, alternate baseline and candidate in A1/B1/B2/A2 order, and check baseline drift before interpreting timing.
 
 ## Validation
 
-Before release or upgrade verification:
-
 ```bash
-cargo fmt --all
-cargo test --all-features
-cargo check --all-features
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo test --locked --all-features --doc -- --include-ignored
+bash scripts/verify_feature_matrix.sh
+cargo doc --locked --all-features --no-deps
 ```
-
-## Current Limits
-
-- Not lock-free; hot-shard writer pressure can still serialize.
-- Snapshot capture acquires routing and ordered shard read locks. Cow views release map locks before traversal, and keep old shard allocations alive. Writes to retained shards incur shard-level copy costs, including user-defined Clone work. Materialized snapshots additionally allocate a whole-map vector.
-- Capacity eviction requires explicit configuration and converges at maintenance boundaries. Estimated entry weights exclude allocator overhead and retained Cow versions. TTL/custom policy execution remains unsupported; see [capacity eviction](#capacity-eviction-unreleased).
-- Lock timing instrumentation is not implemented; `lock_profiles()` does not provide measured contention data.
-- Migration time budgets are checked at safe entry boundaries. User Hash/Clone/Drop and lock waits can cause overruns. Tune batches using measured `budget_overruns` and `max_pause_ns`. Background workers migrate to caller-selected targets.
 
 ## License
 
-Dual license:
-- [MIT](LICENSE-MIT)
-- [Apache-2.0](LICENSE-APACHE)
-
-You may choose either license.
-
-## Disclaimer
-
-- Benchmarks and throughput notes in this README are indicative, not guaranteed.
-- Always validate behavior, latency, and memory usage under your own workload before production rollout.
+Choose either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

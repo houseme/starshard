@@ -354,7 +354,7 @@ where
             for shard in self.all_shards() {
                 let guard = std_read_guard(&shard, "eviction_logical_count");
                 for key in guard.keys() {
-                    per_shard[self.shard_index(key)] += 1;
+                    per_shard[self.shard_index(self.hasher.hash_one(key))] += 1;
                 }
             }
         }
@@ -375,7 +375,8 @@ where
             if config.max_items_per_shard.is_none() && !over_count && !over_weight {
                 break;
             }
-            let index = self.shard_index(&*candidate.key);
+            let hash = self.hasher.hash_one(&*candidate.key);
+            let index = self.shard_index(hash);
             let over_shard = config
                 .max_items_per_shard
                 .is_some_and(|limit| per_shard[index] > limit);
@@ -386,7 +387,7 @@ where
                 continue;
             }
             let active = std_read_guard(&self.shards, "eviction_active")[index].clone();
-            let previous = self.previous_shard(&*candidate.key);
+            let previous = self.previous_shard(hash);
             for shard in active.into_iter().chain(previous) {
                 let mut guard = std_write_guard(&shard, "eviction_remove");
                 if !guard.contains_key(&*candidate.key) {

@@ -22,6 +22,12 @@ impl<K, V, S> ShardData<K, V, S> {
         }
     }
 
+    // While holding the shard write lock no new snapshot can acquire its
+    // first reference. A concurrent view drop can only make a probe redundant.
+    pub(crate) fn is_retained(&self) -> bool {
+        matches!(self, Self::Shared(map) if Arc::strong_count(map) > 1)
+    }
+
     pub(crate) fn as_map(&self) -> &HashMap<K, V, S> {
         match self {
             Self::Owned(map) => map,

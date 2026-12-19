@@ -7,7 +7,10 @@ Features
 ---------
 - `async`: enables `AsyncShardedHashMap` backed by `tokio::sync::RwLock`.
 - `rayon`: enables parallel large synchronous snapshots and optional iterator-builder filtering.
-- `serde`: (sync) serialize/deserialize via a stable map snapshot; async map via snapshot helper.
+- `serde` serializes views and supports sync map round trips.
+- `lifecycle` adds capacity policies, maintenance workers, metrics and drain.
+- `advanced` adds transactions, CAS, versioned snapshots and optional async replication.
+- `full` enables all of these features.
 
 Serde Semantics
 ---------------
@@ -53,7 +56,8 @@ Thread / Task Safety
 - Each shard guarded by a single RwLock (Std or Tokio).
 - A routing guard pins the shard directory for each operation.
 - Multiple shard locks follow active-before-previous generation order, with ascending
-  indices for transactions. Callbacks must not reenter the map.
+  indices for transactions. Callbacks under shard locks must not reenter the
+  map. Eviction notifications run after those locks are released.
 - Mutation metadata is published before shard write locks are released; batches
   aggregate length and version updates per touched shard, including during unwind.
 - `Clone` bounds on `K`,`V` needed for iteration snapshot flattening.
@@ -85,13 +89,14 @@ Limitations
 - Iteration allocates temporary vectors proportional to initialized shards (to snapshot).
 - Not lock-free; large writer pressure can still cause convoying on hot shards.
 
-Future Extension Ideas
------------------------
-- Optional background shard growth / rebalancing.
-- Built-in configurable eviction scheduler integration (LRU per shard / clock / segmented queue).
-- Metrics hooks (pre/post op).
-- Entry/time-bounded migration and snapshot construction with shorter pauses.
-- Cow snapshots share immutable shard storage; retained views copy touched shards on writes.
+Online migration
+----------------
+- The caller selects the destination shard count. Reads check the active
+  generation first. Ordinary removals delete directly from the owning shard.
+- `advance_rebalance(n)` limits source slots. Use `advance_rebalance_with_options`
+  for entry and cooperative time budgets, or `spawn_rebalance` for a worker.
+- A retained Cow view keeps old shard allocations alive. Clear and drain
+  prepare every required copy before the first committed removal.
 
 Examples
 ---------
@@ -315,3 +320,12 @@ pub use async_entry::{AsyncEntry, AsyncOccupiedEntry, AsyncVacantEntry};
 
 #[cfg(test)]
 mod tests;
+
+// Keep the examples shipped on crates.io and in the Chinese guide executable.
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../README_CN.md")]
+mod readme_cn {}

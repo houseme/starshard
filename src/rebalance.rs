@@ -408,6 +408,10 @@ impl<'a> BatchTimer<'a> {
             budget,
         }
     }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.budget != 0 && elapsed_ns(self.started) >= self.budget
+    }
 }
 impl Drop for BatchTimer<'_> {
     fn drop(&mut self) {
@@ -509,53 +513,87 @@ impl Drop for AsyncRebalanceHandle {
     }
 }
 
-/// Removed payloads are owned by the batch before map locks, so they are dropped
-/// after locks are released, including when a later key's Hash/Clone panics.
-pub(crate) struct RetiredEntry<K, V, S> {
-    _key: K,
-    _query: K,
-    _value: Option<V>,
-    _map: Option<hashbrown::HashMap<K, V, S>>,
+/// Declared before routing so retired payloads drop after unlock, even on
+/// unwind or cancellation. Ordinary moves retire only a key. Large values
+/// and old tables need storage only on conflicts or destination growth.
+pub(crate) struct MigrationBatch<K, V, S> {
+    pub(crate) pending: Vec<K>,
+    retired_keys: Vec<K>,
+    retired_values: Vec<V>,
+    retired_maps: Vec<hashbrown::HashMap<K, V, S>>,
 }
 
-pub(crate) fn move_one<K, V, S>(
-    active: &mut hashbrown::HashMap<K, V, S>,
-    source: &mut hashbrown::HashMap<K, V, S>,
-    key: K,
-) -> RetiredEntry<K, V, S>
+impl<K, V, S> MigrationBatch<K, V, S>
 where
     K: Eq + std::hash::Hash + Clone,
     V: Clone,
     S: std::hash::BuildHasher + Clone,
 {
-    let destination_key = key.clone();
-    let mut staged = if active.len() == active.capacity() {
-        let mut map = active.clone();
-        map.reserve(1);
-        Some(map)
-    } else {
-        None
-    };
-    let destination = staged
-        .as_mut()
-        .unwrap_or(&mut *active)
-        .entry(destination_key);
-    let (retired_key, value) = source
-        .remove_entry(&key)
-        .expect("routing and shard locks pin selected source key");
-    let retired_value = match destination {
-        hashbrown::hash_map::Entry::Vacant(entry) => {
-            entry.insert(value);
-            None
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            retired_keys: Vec::new(),
+            retired_values: Vec::new(),
+            retired_maps: Vec::new(),
         }
-        hashbrown::hash_map::Entry::Occupied(_) => Some(value),
-    };
-    let retired_map = staged.map(|replacement| std::mem::replace(active, replacement));
-    RetiredEntry {
-        _key: retired_key,
-        _query: key,
-        _value: retired_value,
-        _map: retired_map,
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        source: &hashbrown::HashMap<K, V, S>,
+        remaining: usize,
+        timer: &BatchTimer<'_>,
+    ) {
+        for key in source.keys().take(remaining) {
+            self.pending.push(key.clone());
+            if timer.expired() {
+                break;
+            }
+        }
+        self.retired_keys.reserve(self.pending.len());
+    }
+
+    pub(crate) fn move_one(
+        &mut self,
+        active: &mut hashbrown::HashMap<K, V, S>,
+        source: &mut hashbrown::HashMap<K, V, S>,
+        reserve: usize,
+    ) {
+        // Only empty targets can grow without hashing resident keys.
+        if active.capacity() == 0 {
+            active.reserve(reserve);
+        }
+        let mut staged = if active.len() == active.capacity() {
+            self.retired_maps.reserve(1);
+            let mut map = active.clone();
+            map.reserve(1);
+            Some(map)
+        } else {
+            None
+        };
+
+        // The occupied handle borrows only the source map. Reuse the prepared
+        // key as the destination key, with no further user Hash/Eq after removal.
+        let key = self.pending.pop().expect("selected a prepared key");
+        let hashbrown::hash_map::EntryRef::Occupied(source) = source.entry_ref(&key) else {
+            unreachable!("routing and shard locks pin the selected source key");
+        };
+        let destination = staged.as_mut().unwrap_or(&mut *active).entry(key);
+        if matches!(destination, hashbrown::hash_map::Entry::Occupied(_)) {
+            self.retired_values.reserve(1);
+        }
+        let (retired_key, value) = source.remove_entry();
+        match destination {
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            hashbrown::hash_map::Entry::Occupied(_) => self.retired_values.push(value),
+        }
+        if let Some(replacement) = staged {
+            self.retired_maps
+                .push(std::mem::replace(active, replacement));
+        }
+        self.retired_keys.push(retired_key);
     }
 }
 

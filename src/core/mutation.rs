@@ -4,13 +4,14 @@ use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use super::types::ShardData;
 use hashbrown::HashMap;
 
 /// Prepare the destination before detaching a previous-generation entry.
 /// Both maps must be write-locked in active-before-previous order by the caller.
 pub(crate) fn promote_entry<K, V, S, Q>(
-    active: &mut HashMap<K, V, S>,
-    previous: &mut HashMap<K, V, S>,
+    active: &mut ShardData<K, V, S>,
+    previous: &mut ShardData<K, V, S>,
     key: &Q,
 ) where
     K: Eq + Hash + Clone + Borrow<Q>,
@@ -18,10 +19,16 @@ pub(crate) fn promote_entry<K, V, S, Q>(
     S: BuildHasher + Clone,
     Q: Eq + Hash + ?Sized,
 {
-    let Some((stored_key, _)) = previous.get_key_value(key) else {
+    // A miss must not detach either retained Cow shard. For unique storage,
+    // look up the source once and reuse the occupied handle for removal.
+    if previous.is_retained() && !previous.contains_key(key) {
+        return;
+    }
+    let hashbrown::hash_map::EntryRef::Occupied(source) = previous.entry_ref(key) else {
         return;
     };
-    let destination_key = stored_key.clone();
+    let destination_key = source.key().clone();
+    let active = &mut **active;
     // Growth can hash existing keys and panic. Stage that work when necessary
     // so neither live generation is altered before destination preparation.
     let mut staged = if active.len() == active.capacity() {
@@ -36,9 +43,7 @@ pub(crate) fn promote_entry<K, V, S, Q>(
         .unwrap_or(&mut *active)
         .entry(destination_key);
     // With one spare slot, VacantEntry insertion does not grow or rehash.
-    let Some((retired_key, value)) = previous.remove_entry(key) else {
-        return;
-    };
+    let (retired_key, value) = source.remove_entry();
     let retired_value = match destination {
         hashbrown::hash_map::Entry::Vacant(entry) => {
             entry.insert(value);

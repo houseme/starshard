@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-20
+
+### Upgrade notes
+
+- Existing public signatures, feature defaults and serialization formats are preserved. See the [2.5 upgrade guide](MIGRATION-1X-TO-2X.md#47-upgrading-from-242-to-250) for changes that affect shard allocation and diagnostics.
+- Refresh the English and Chinese guides and run their Rust examples in all-feature doctests.
+
+### Fixed
+
+- Prepare all retained Cow shards before synchronous clear or drain removes any entry. A user Clone panic during preparation leaves contents, length, snapshot version and migration progress intact.
+- Keep uninitialized shard slots empty on missing deletes, conditional updates and CAS attempts, including misses during online migration. Preserve lifecycle read accounting.
+- Delete unmigrated keys directly from their source shard on ordinary single and batch deletes. A retained, unrelated destination no longer triggers user Clone during deletion.
+
+### Changed
+
+- Reuse routing hashes across generations and source entry handles during promotion. Read migration batches in bounded groups under the directory locks, keeping active entries pinned through fallback.
+- Reuse prepared migration keys, pinned directories and the batch cursor. Store retired values and tables only when needed. Keep the source reachable until destination preparation succeeds.
+- Group dense batches by direct shard index and keep sparse grouping proportional to input size. Batch reads store input positions and preserve duplicate results in order.
+- Remove duplicate transaction key lists and reuse routing hashes across lock acquisition and commit. Compute shard statistics in one pass and read utilization without locking individual shards.
+
+### Tests and benchmarks
+
+- Add sync and async batch-read benchmarks, model comparisons, copy counts and panic regressions. Extend the migration driver with a fixed-entry mode and the stress examples with seeded workloads, sampled latencies and consistency checks.
+- Cover cold destinations, stale entry handles, concurrent promotion and removal, and opposing transaction orders during resizing. Add Criterion measurements of reads and deletions against the previous generation.
+
+### Dependencies
+
+- Update rustc-hash to 2.1.5, Tokio to 1.54.2, serde to 1.0.230, tracing to 0.1.45 and the locked development dependencies.
+
 ## [2.4.2] - 2026-12-02
 
 ### Added

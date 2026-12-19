@@ -8,136 +8,182 @@
 
 [English](README.md) | 简体中文
 
-Starshard 是一个高性能、延迟初始化分片的并发 `HashMap`。
+Starshard 是一个支持同步和 Tokio 异步调用的 Rust 并发哈希表。分片按需分配，单键更新具有原子性，在线调整分片数量时仍可获取一致快照。
 
-它面向真实生产场景，重点解决：
-- 单全局锁在混合读写下的竞争问题，
-- 同步/异步代码路径的一致能力，
-- 扩容重平衡与快照策略的可控取舍。
+**2.5.0** 减少了在线迁移时的重复查找和复制。条件更新未命中时保留空槽位，批量清空前先完成写时复制准备。详见[变更记录](CHANGELOG.md)和[升级指南](MIGRATION-1X-TO-2X_CN.md)。
 
-## 当前状态
+[快速开始](#快速开始) · [常用操作](#常用操作) · [快照](#快照) · [调整分片数量](#调整分片数量) · [容量淘汰](#容量淘汰) · [并发压测](#可复现的并发压测)
 
-当前 crate 版本为 `2.4.2`。发布变更记录在 [CHANGELOG.md](CHANGELOG.md#242---2026-12-02)。
+## 快速开始
 
-`2.4.2` 新增按需启用的容量淘汰、分片级写时复制快照和可监督重平衡。配置限制与性能取舍见变更记录。
-
-截至 `v2.4.0` 已交付的 Roadmap 主能力：
-- 自适应分片扩容与重平衡（停顿式 + 在线渐进）。
-- 快照模式（`Clone` / `Cached` / `Cow`）及基于 epoch 的缓存失效机制。
-- Patch 级依赖治理：`async` feature 不再强制启用 Tokio 多线程运行时。
-- 同步/异步 map 都支持 Entry 风格和 get-or-create 原子初始化 API。
-- 迁移期间的条件操作、CAS、事务保持一致性，快照覆盖新旧两代分片。
-- 共享快照句柄与借用键查询，快照重建允许普通读取继续。
-- 按分片汇总批量元数据，以及计入 primary、受超时约束并保持顺序的复制。
-
-从 2.3.x 升级时，快照版本改为标识已提交数据，无效复制拓扑会被拒绝。使用高级 API 前请阅读 [2.4 升级说明](MIGRATION-1X-TO-2X_CN.md#45-从-23x-升级到-240)。本轮优化有操作次数与分配次数证据，具体负载的吞吐和 p99 仍需实测。
-
-## 安装
+2.5.0 发布后可使用以下依赖配置。发布前验证本地代码时，可使用指向仓库目录的 `path` 依赖。
 
 ```toml
 [dependencies]
-starshard = { version = "2.4.2", features = ["async", "rayon", "serde", "lifecycle", "advanced"] }
-# 最小依赖：
-# starshard = "2.4.2"
+starshard = "2.5.0"
 ```
-
-## 5 分钟上手路径
-
-1. 先用默认同步 map：`ShardedHashMap::new(64)`。
-2. 如果在 Tokio 运行时内，切换到 `AsyncShardedHashMap`。
-3. 如果快照调用频繁，先尝试 `SnapshotMode::Cached`，再评估 `SnapshotMode::Cow`。
-4. 如果分片数量来自用户输入或外部配置，优先用严格构造器（`try_with_*`）。
-
-迁移说明：
-- [1.x 到 2.x 使用差异](MIGRATION-1X-TO-2X_CN.md)
-
-## 特性开关
-
-| Feature | 能力 | 典型场景 |
-|---|---|---|
-| `async` | `AsyncShardedHashMap`（Tokio `RwLock`） | 异步服务与任务系统 |
-| `rayon` | 大型同步快照；启用 `lifecycle` 时支持 `IterBuilder` 并行过滤 | 大规模扫描和较重的过滤计算 |
-| `serde` | 同步版序列化/反序列化 + 异步快照序列化辅助 | 持久化与数据导出 |
-| `lifecycle` | 容量策略/worker、操作计数、`drain` 与状态查询 | 有限容量缓存与维护 |
-| `advanced` | 事务/CAS/复制/诊断 API | 高级并发控制与控制面 |
-
-## 快速上手（同步）
 
 ```rust
 use starshard::ShardedHashMap;
 
-let m: ShardedHashMap<String, i32> = ShardedHashMap::new(64);
-m.insert("k1".into(), 10);
-assert_eq!(m.get_borrowed("k1"), Some(10));
-assert_eq!(m.len(), 1);
+let counters = ShardedHashMap::<String, u64>::new(64);
+let key = String::from("requests");
+assert_eq!(counters.get_or_insert_with(key.clone(), || 0), 0);
+counters.compute_if_present(&key, |n| Some(*n + 1));
+assert_eq!(counters.get_borrowed("requests"), Some(1));
+assert_eq!(counters.read_with("requests", |n| *n > 0), Some(true));
 ```
 
-## 快速上手（异步）
+克隆 map 会共享底层数据和锁。`get` 会复制值，`read_with` 可以在分片读锁内借用值并返回计算结果。键类型为 `String` 时，`get_borrowed`、`contains_borrowed` 和 `remove_borrowed` 都能直接接受 `&str`。
+
+### Tokio
+
+在应用中直接添加 Tokio 依赖，用于启动运行时和使用宏。以下配置也支持定时容量维护。
+
+```toml
+[dependencies]
+starshard = { version = "2.5.0", features = ["async", "lifecycle"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+```
 
 ```rust
-#[cfg(feature = "async")]
-#[tokio::main]
-async fn main() {
-    use starshard::AsyncShardedHashMap;
+use starshard::AsyncShardedHashMap;
 
-    let m: AsyncShardedHashMap<String, i32> = AsyncShardedHashMap::new(64);
-    m.insert("k1".into(), 10).await;
-    assert_eq!(m.get_borrowed("k1").await, Some(10));
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let map = AsyncShardedHashMap::new(16);
+    let added = map.batch_insert([(1, 10), (2, 20), (1, 30)]).await;
+    assert_eq!(added, 2);
+    assert_eq!(map.batch_get(&[1, 3, 1]).await, vec![Some(30), None, Some(30)]);
+    assert_eq!(map.batch_remove([1, 1]).await, 1);
 }
 ```
 
-## 常用操作速查
+### 特性开关
 
-| 目标 | 同步 API | 异步 API |
-|---|---|---|
-| 插入/更新 | `insert(k, v)` | `insert(k, v).await` |
-| 读取 | `get(&k)` | `get(&k).await` |
-| 借用键读取 | `get_borrowed(q)` | `get_borrowed(q).await` |
+| 特性 | 能力 |
+| --- | --- |
+| `rayon`（默认） | 并行收集大型同步快照，配合 `lifecycle` 支持 `IterBuilder` 并行过滤 |
+| `async` | 使用 Tokio 读写锁的 `AsyncShardedHashMap` |
+| `serde` | 同步 map 的序列化和反序列化，以及可序列化的快照视图 |
+| `lifecycle` | 操作计数、内存统计、`drain`、容量策略和维护任务 |
+| `advanced` | 比较交换、事务、版本快照，配合 `async` 支持副本写入 |
+| `full` | 启用以上全部特性 |
+
+只需要基础同步操作时，可设置 `default-features = false`。异步 map 要求键和值满足 `'static`。数据操作通常需要 `.await`，构造器、`shard_count()`、`rebalance_status()` 和 `rebalance_telemetry()` 可同步调用。
+
+### 选择分片数量
+
+`new(0)` 使用默认的 64 个槽位。分片数可以不是 2 的幂。默认上限为 262,144，普通构造器会将超出上限的请求截断。希望显式处理错误时，使用返回 `ShardCountError` 的 `try_with_shards_and_hasher` 或 `try_with_shards_and_hasher_capped`。`with_shards_and_hasher_and_snapshot_mode` 可同时指定哈希器和快照策略。
+
+`shard_utilization()` 仅读取目录，返回已初始化槽位的百分比。`shard_stats()` 还统计条目分布、空分片数和最大负载。两者只反映当前代。迁移期间 `memory_stats()` 会计入新旧两代。选择分片数时应结合键分布和竞争情况，针对同一个热点键的写入仍会串行执行。
+
+## 常用操作
+
+| 目标 | 同步 | Tokio |
+| --- | --- | --- |
+| 插入或替换 | `insert(k, v)` | `insert(k, v).await` |
+| 读取或判断存在 | `get(&k)`、`contains(&k)` | `get(&k).await`、`contains(&k).await` |
 | 删除 | `remove(&k)` | `remove(&k).await` |
-| entry 插入/更新 | `entry(k).or_insert_with(f)` | `entry(k).await.or_insert_with(f).await` |
-| 获取或插入 | `get_or_insert_with(k, f)` | `get_or_insert_with(k, f).await` |
-| 批量插入 | `batch_insert(items)` | `batch_insert(items).await` |
-| 批量读取 | `batch_get(&keys)` | `batch_get(&keys).await` |
-| 条件更新 | `compute_if_present(&k, f)` | `compute_if_present(&k, f).await` |
-| 条件插入 | `compute_if_absent(k, f)` | `compute_if_absent(k, f).await` |
-| 指标/内省 | `shard_stats()` / `memory_stats()` | `shard_stats().await` / `memory_stats().await` |
-
-使用 `get_borrowed`、`contains_borrowed`、`remove_borrowed` 可传入借用键，例如用 `&str` 查询 `String` 键。原有 `get`、`contains`、`remove` 保留 `&K` 签名；读取仍返回克隆后的值。
-
-Entry 风格插入/更新：
+| 缺失时初始化 | `get_or_insert_with(k, f)` | `get_or_insert_with(k, f).await` |
+| 存在时更新或删除 | `compute_if_present(&k, f)` | `compute_if_present(&k, f).await` |
+| 批量写入 | `batch_insert(pairs)` | `batch_insert(pairs).await` |
+| 按输入顺序读取 | `batch_get(&keys)` | `batch_get(&keys).await` |
+| 批量删除 | `batch_remove(keys)` | `batch_remove(keys).await` |
+| 捕获快照视图 | `snapshot_view()` | `snapshot_view().await` |
 
 ```rust
 use starshard::ShardedHashMap;
 
-let map: ShardedHashMap<String, usize> = ShardedHashMap::new(16);
-let value = map
-    .entry("read-version".to_string())
-    .and_modify(|count| *count += 1)
-    .or_insert_with(|| 1);
-assert_eq!(value, 1);
+let map = ShardedHashMap::new(8);
+map.entry("jobs").or_insert(0);
+map.entry("jobs").and_modify(|n| *n += 1);
+assert_eq!(map.get(&"jobs"), Some(1));
 ```
 
-原子 get-or-create 辅助方法：
+- `Entry` 的类型反映句柄创建时的状态。每个修改方法都会在锁内重新检查键，链式调用不会一直持有同一把锁。
+- `compute_if_absent` 等价于缺失时初始化。`compute_if_present` 的同步回调接收 `&V`，异步回调接收复制出的 `V`。回调返回 `None` 时删除该键。
+- 持锁执行的回调应尽量简短，不能通过原 map 或它的克隆再次操作同一张表。
+- `batch_insert` 返回新增逻辑键数，重复键保留最后写入的值。`batch_remove` 返回实际删除数。`batch_get` 保留输入顺序和重复位置，缺失位置返回 `None`。
+- 分片布局稳定时，批量操作按分片分组。其他调用可以观察到部分完成的批次，取消后已提交的修改仍会保留。`len()` 使用原子计数，写入结束后与实际键数一致。跨键读取需要同一时点的数据时，请使用快照。
+
+## 快照
+
+| 模式 | 捕获和复用成本 |
+| --- | --- |
+| `Clone`（默认） | 每次生成独立快照。`snapshot_view()` 复制已初始化的分片。 |
+| `Cached` | 写入前可反复复用 `shared_snapshot()`，捕获视图时仍会复制分片。 |
+| `Cow` | `snapshot_view()` 共享分片。旧视图仍持有某分片时，对该分片的首次写入会复制它。 |
 
 ```rust
-use starshard::ShardedHashMap;
+use starshard::{ShardedHashMap, SnapshotMode};
 
-let map: ShardedHashMap<String, Vec<u64>> = ShardedHashMap::new(16);
-let lane = map.get_or_insert_with("read-version".to_string(), Vec::new);
-assert!(lane.is_empty());
+let map = ShardedHashMap::with_snapshot_mode(8, SnapshotMode::Cow);
+map.insert(1, String::from("draft"));
+let before = map.snapshot_view();
+map.insert(1, String::from("ready"));
+
+assert_eq!(before.iter().next().unwrap().1, "draft");
+assert_eq!(map.get(&1).as_deref(), Some("ready"));
+assert_ne!(before.version(), map.snapshot_view().version());
 ```
 
-## 容量淘汰（未发布）
+捕获时按顺序读取两代目录和分片，写入者可能需要等待。Cow 视图可以在释放锁后借用条目进行遍历，长期持有旧视图会延长旧分片的内存占用。`clear` 和 `drain` 在移除第一条数据前完成所有必要的 Cow 复制。准备期间若 `Clone` 发生 panic，原有数据和版本保持不变。
 
-`lifecycle` 提供本轮新增的容量维护和操作指标。功能回归已通过，性能目标继续单独验收。
+`shared_snapshot()` 会生成 `Arc<Vec<(K, V)>>`。在 Cached 和 Cow 模式下，缓存命中只需校验版本，无需获取路由锁。`iter()` 返回拥有所有权的条目，同步版返回迭代器，异步版返回向量。`keys()` 和 `values()` 只复制需要的一侧。`advanced` 的 `cow_snapshot()` 也使用已生成的条目向量。版本用于标识变化，`snapshot_at_version` 只返回匹配的当前版本。
 
-`EvictionConfig` 配置 LRU/LFU，FIFO 通过独立的 `CapacityPolicy` 和 `EvictionOptions` 选择。全局 `max_entries` 与分片 `max_items_per_shard` 互斥，零是有效上限。配置在构造时安装，各 map clone 共享状态。
+启用 `serde` 后，同步 map 序列化为包含 `shard_count` 和 `entries` 的对象，反序列化时通过 `S::default()` 重建哈希器。`SnapshotView` 和异步 `async_snapshot_serializable().await` 返回的包装类型都序列化为键值对数组。先捕获 Cow 视图再序列化可避免复制键和值。
 
-下面使用手动调度，成功完成的修改仍会执行限额维护，同时使用估算权重限制存活条目。
+## 调整分片数量
+
+调用者指定目标分片数。`rebalance_to(target, RebalanceOptions::default())` 在独占路由锁期间准备新布局。设置 `background = true` 时分批推进，方法仍会等待迁移完成。
+
+### 手动在线迁移
 
 ```rust
-use std::collections::hash_map::RandomState;
+use starshard::{RebalanceOptions, ShardedHashMap};
+
+let map = ShardedHashMap::new(8);
+map.batch_insert((0..1_000).map(|k| (k, k)));
+map.start_rebalance_online(32).unwrap();
+let options = RebalanceOptions {
+    batch_size: 64,
+    max_pause_ns: 100_000,
+    ..Default::default()
+};
+while map.rebalance_status().state == "migrating" {
+    let batch = map.advance_rebalance_with_options(&options);
+    assert!(batch.moved_entries <= options.batch_size);
+}
+assert_eq!(map.len(), 1_000);
+assert_eq!(map.shard_count(), 32);
+```
+
+迁移开始后，新写入进入当前代。读取先查当前代，未命中时回查上一代。普通 `remove`、`remove_borrowed` 和 `batch_remove` 直接从键所在的一代删除，省去搬迁和创建空目标分片的开销。批量读取分组持有目录锁，冷分片可以在组间初始化。
+
+`advance_rebalance(n)` 按源槽位计数。`advance_rebalance_with_options` 通过 `batch_size` 限制条目数，在安全提交边界检查 `max_pause_ns`。传入 0 关闭时间限制。锁等待、分片复制和用户代码可能使实际耗时超过预算，可用 `rebalance_telemetry()` 查看实测暂停时间和超限次数。
+
+### 后台迁移任务
+
+```rust
+use starshard::{RebalanceOptions, ShardedHashMap};
+
+let map = ShardedHashMap::<u64, u64>::new(8);
+map.insert(1, 10);
+let handle = map.spawn_rebalance(32, RebalanceOptions::default()).unwrap();
+assert!(handle.join().unwrap().completed);
+assert_eq!(map.get(&1), Some(10));
+```
+
+`pause_rebalance()` 和 `resume_rebalance()` 控制推进。任务句柄支持 `cancel()` 和 `join()`，丢弃句柄时会请求取消，异步句柄还会中止等待中的任务。两代数据仍然可达，之后可以手动推进或启动新任务。当前版本需要显式指定扩缩容目标。
+
+## 容量淘汰
+
+启用 `lifecycle` 后，可通过 `EvictionConfig` 选择 LRU 或 LFU，通过 `EvictionOptions` 选择 FIFO。全局条目上限 `max_entries` 和按当前路由计算的分片上限 `max_items_per_shard` 互斥，0 是有效上限。两者均可配合权重预算使用。
+
+```rust
 use starshard::{CapacityPolicy, EvictionConfig, EvictionOptions, ShardedHashMap, SnapshotMode};
+use std::collections::hash_map::RandomState;
 
 let options = EvictionOptions::new(EvictionConfig {
     max_entries: Some(2),
@@ -145,228 +191,94 @@ let options = EvictionOptions::new(EvictionConfig {
     ..EvictionConfig::default()
 })
 .with_policy(CapacityPolicy::Fifo)
-.with_memory_budget(1024, |key: &String, value: &Vec<u8>| key.len() + value.len());
-let map = ShardedHashMap::try_with_manual_eviction(
+.with_memory_budget(1024, |k: &String, v: &Vec<u8>| k.len() + v.len());
+
+let cache = ShardedHashMap::try_with_manual_eviction(
     4, RandomState::new(), SnapshotMode::Clone, options,
 ).unwrap();
-map.insert("first".into(), vec![1]);
-map.insert("second".into(), vec![2]);
-map.insert("third".into(), vec![3]);
-assert_eq!(map.len(), 2);
-assert_eq!(map.get_borrowed("first"), None);
+cache.insert("first".into(), vec![1]);
+cache.insert("second".into(), vec![2]);
+cache.insert("third".into(), vec![3]);
+assert_eq!(cache.len(), 2);
+assert_eq!(cache.get_borrowed("first"), None);
 ```
 
-权重预算累计用户估算函数返回的条目权重。估算函数在修改的锁作用域内执行，对同一条目状态应返回稳定结果。旧 Cow 视图保留的分配和分配器开销需要单独测量。FIFO 替换值时保留插入年龄，LRU/LFU 记录逻辑访问，快照扫描和物理迁移保留既有排名。
+估算函数在锁内执行，应对相同条目状态给出稳定权重。权重预算不包含旧快照和分配器开销。FIFO 替换值时保留插入时间顺序，LRU 和 LFU 使用逻辑访问历史。快照扫描和物理迁移保持原有排名。
 
-`background_enabled = true` 会让 `try_with_eviction` / `try_with_eviction_options` 启动周期 worker。同步版本使用线程，异步版本需要当前 Tokio runtime 启用 time driver。下面的示例使用 `async` + `lifecycle`，并直接依赖启用 `rt`、`time` 的 Tokio。
+- **调度方式**　`try_with_manual_eviction` 要求 `background_enabled = false`，成功修改后仍会执行容量维护。同步手动构造器接受借用数据。支持后台任务的构造器要求数据满足 `'static`。`try_with_eviction` 和 `try_with_eviction_options` 返回启动错误，`with_eviction` 在失败时会 panic。
+- **任务管理**　自动维护在最后一个外部 map 句柄释放后停止。异步启动需要已进入启用时间驱动的 Tokio 运行时。`spawn_eviction_task()` 可显式启动支持取消和等待结束的任务，`eviction_worker_status()` 返回其状态。
+- **异常恢复**　并发、取消、panic 和调整分片数量都可能留下待处理的维护工作。可检查 `eviction_runtime_stats()`，调用 `enforce_eviction_limits()` 或等后续修改和定时维护处理。`evict(n)` 和 `evict_lru(n)` 的参数是目标剩余条目数，返回实际删除数。
+- **回调**　`set_evict_callback` 在释放数据锁和元数据锁后同步执行，允许重新访问 map。回调 panic 会被隔离，同线程嵌套通知会被抑制。`clear_evict_callback` 移除回调。
+- **指标**　即使没有配置容量策略，`metrics_snapshot()` 和 `reset_metrics()` 也可读取或重置按元素累计的共享计数器。各计数器独立采样，核对精确总数时应先停止写入。
+
+容量构造器拒绝 TTL、自定义淘汰谓词，以及相互冲突的数量限制。启用容量策略的 map 会在执行副本写入前拒绝该请求。
+
+## 事务和副本写入
+
+启用 `advanced` 后，可以使用事务更新多个键。事务按索引升序锁定当前代分片，再按相同规则锁定上一代分片。
 
 ```rust
-use std::time::Duration;
-use starshard::{AsyncShardedHashMap, EvictionConfig};
+use starshard::{ShardedHashMap, Transaction, TransactionResult};
 
-let runtime = tokio::runtime::Builder::new_current_thread()
-    .enable_time()
-    .build()
-    .unwrap();
-runtime.block_on(async {
-    let map = AsyncShardedHashMap::<u64, u64>::try_with_eviction(
-        4, EvictionConfig::auto_lru(2, Duration::from_secs(60)),
-    ).unwrap();
-    map.batch_insert([(1, 10), (2, 20), (3, 30)]).await;
-    assert!(map.len().await <= 2);
-});
+let map = ShardedHashMap::new(4);
+let mut txn = Transaction::new();
+txn.write("left", 7);
+txn.write("right", 7);
+assert!(matches!(map.execute_transaction(txn), TransactionResult::Committed(())));
+assert!(map.compare_and_swap(&"left", &7, 8).is_success());
 ```
 
-`try_with_manual_eviction` 接受 `background_enabled=false`，并支持同步借用键值。worker 构造要求数据满足 `'static`。`with_eviction` 会在配置或启动失败时 panic，需要处理错误时使用 `try_*` 构造。`spawn_eviction_task()` 可显式启动单个 worker，返回支持 `cancel()`、`join()` 的监督句柄，异步等待为 `join().await`。自动构造把句柄保存在外部所有权对象中，最后一个外部 map clone 释放时终止周期任务。取消保留已提交删除，`eviction_worker_status()` 提供状态和退出原因。
+`Transaction::read` 将键加入事务涉及的范围，不返回读取结果。发生 panic 时，已执行的操作可能已提交。CAS 失败时返回当前值，键缺失时返回拟写入的新值。`lock_profiles()` 目前不提供耗时样本。
 
-成功修改、显式 `enforce_eviction_limits()` 和后台 tick 负责限额收敛。并发、取消、panic 或拓扑变更期间可以留下 `pending` / `dirty`，后续修改或维护负责修复。`evict(target_count)` / `evict_lru(target_count)` 的参数指定最终剩余条目目标，返回本次删除数。未配置策略时返回零。分片预算按照 active 路由计算两代数据，维护可能等待路由和分片锁。
+同时启用 `async` 和 `advanced` 后，可通过 `try_with_replication` 配置远端副本。副本总数与写入法定数量均包含主节点。复制写入先在本地执行，排队、本地应用和远端分发共用一个超时。不同 map 句柄上的复制写入保持顺序。失败或取消可能保留已经应用的写入。普通读写只访问本地。副本写入需要 Tokio 时间驱动，当前不提供共识协议或法定数量读取。
 
-`set_evict_callback` 在删除、长度/版本和计数提交并释放 map/metadata 锁后同步执行。回调 panic 被隔离，同线程内的嵌套回调派发会被抑制并计数，嵌套修改仍执行容量维护。持续重插数据的回调可能留下后续维护工作。`clear_evict_callback` 移除共享回调。
+## 基准测试
 
-启用 `lifecycle` 后，普通 map 也通过 `metrics_snapshot()` / `reset_metrics()` 记录逐元素操作，因此会有原子计数开销。逻辑查询和修改进入操作计数，容量淘汰使用独立计数。并发读取和 reset 分别采样各计数，精确核对需要在操作静止后进行。`eviction_runtime_stats()` 还提供待修复状态、估算权重、维护耗时及回调诊断。
-
-容量构造器对 `TimeToLive`、`Custom` 和非空 `ttl` 返回明确错误，过期语义继续在 F 系列跟踪。配置容量的 map 调用 `insert_replicated` / `remove_replicated` 时返回 `ReplicaError::Rejected`，普通本地修改用于缓存写入。
-
-## 构造器选型
-
-按“安全边界 + 控制度”选择：
-
-- 兼容型（超限自动钳制）：
-  - `with_shards_and_hasher(...)`
-  - `with_shards_and_hasher_capped(...)`
-- 严格型（超限返回 `ShardCountError`）：
-  - `try_with_shards_and_hasher(...)`
-  - `try_with_shards_and_hasher_capped(...)`
-- 带快照模式：
-  - `with_snapshot_mode(...)`
-  - `with_shards_and_hasher_and_snapshot_mode(...)`
-  - `with_shards_and_hasher_capped_and_snapshot_mode(...)`
-
-## 自适应重平衡（`v2.2.1`）
-
-### 停顿式重平衡
-
-```rust
-use starshard::{RebalanceOptions, ShardedHashMap};
-
-let m: ShardedHashMap<String, i32> = ShardedHashMap::new(8);
-let report = m.rebalance_to(32, RebalanceOptions::default()).unwrap();
-assert_eq!(report.from_shards, 8);
-assert_eq!(report.to_shards, 32);
-```
-
-### 在线渐进迁移
-
-```rust
-use starshard::ShardedHashMap;
-
-let m: ShardedHashMap<String, i32> = ShardedHashMap::new(8);
-m.start_rebalance_online(32).unwrap();
-
-while m.rebalance_status().state == "migrating" {
-    m.advance_rebalance(2);
-}
-
-assert_eq!(m.rebalance_status().state, "idle");
-```
-
-语义说明：
-- 写入立即路由到新 active 分片。
-- 迁移期间读取走 active 优先，miss 后回退 previous。
-- 所有源分片迁移完成后，状态回到 `idle`。
-- 每次推进会暂停 map 操作，最多搬迁指定数量的源分片；单个源分片较大时仍可能出现长暂停。该数量不代表时间预算或条目数预算。
-
-### 有预算的批次与后台任务
-
-`advance_rebalance_with_options(&options)` 按 `batch_size` 限制每批搬迁条目数，并在安全提交边界检查 `max_pause_ns`。单次 Hash/Clone、分片复制和锁等待可能超出该预算，`rebalance_telemetry()` 会报告实测耗时与超时次数。
-
-```rust
-use starshard::{RebalanceOptions, ShardedHashMap};
-
-let map = ShardedHashMap::<u64, u64>::new(8);
-map.batch_insert((0..1_000).map(|key| (key, key)));
-let worker = map.spawn_rebalance(32, RebalanceOptions {
-    background: true,
-    batch_size: 64,
-    max_pause_ns: 100_000,
-}).unwrap();
-assert!(worker.join().unwrap().completed);
-```
-
-`pause_rebalance()` 在批次边界暂停，`resume_rebalance()` 恢复。后台句柄支持 `cancel()` 和 `join()`，丢弃句柄会请求停止。取消后已经搬迁的数据保持可达，可通过手动推进或新 worker 继续完成。异步对应方法使用 `.await`，异步句柄丢弃还会中止待处理的 await。
-
-`rebalance_to()` 在迁移完成后返回。`background = true` 时采用协作式条目批次，`spawn_rebalance()` 用于返回可监督的后台句柄。worker 根据预算超时降低后续批次大小。负载阈值驱动的自动扩缩容仍列在 G 线计划中。
-
-## 快照模式（`v2.2.1`）
-
-`SnapshotMode` 支持按负载选择：
-
-- `Clone`：每次请求都重建快照（默认模式）。
-- `Cached`：复用带版本的全 map 共享快照，写入后失效。
-- `Cow` 以共享句柄持有不可变分片。`snapshot_view()` 捕获分片句柄时零键值复制。视图仍持有某个分片时，对该分片的写入会触发分片级复制。
-
-`shared_snapshot()` 的有效缓存命中只需短暂校验数据版本。缓存缺失时，构建锁合并重建请求，并通过有序分片读锁捕获一致视图。Cow 在释放 map 锁后复制输出条目，Clone/Cached 在分片读锁保护下复制。异步缓存读取保留 Tokio 协作式调度预算。
-
-`snapshot_view()` 返回支持借用迭代的 `SnapshotView`，同时捕获数据版本和 active 分片数。Cow 视图持有分片分配，保留多个视图并继续写入会增加内存占用。释放视图后，旧分片可随最后一个引用释放而回收。Clone/Cached 下调用该接口会复制已初始化分片。
-
-`iter()` 输出拥有所有权的条目。`shared_snapshot()` 将条目物化为 `Arc<Vec<(K,V)>>`，并在 Cached/Cow 模式缓存。advanced 下的 `cow_snapshot()` 包装该物化结果及数据版本。这些接口创建新物化快照时会复制条目。需要低拷贝捕获和借用遍历时，使用 Cow 模式的 `snapshot_view()`。
-
-```rust
-use starshard::{ShardedHashMap, SnapshotMode};
-
-let clone_map: ShardedHashMap<String, i32> =
-    ShardedHashMap::with_snapshot_mode(64, SnapshotMode::Clone);
-let cached_map: ShardedHashMap<String, i32> =
-    ShardedHashMap::with_snapshot_mode(64, SnapshotMode::Cached);
-let cow_map: ShardedHashMap<String, i32> =
-    ShardedHashMap::with_snapshot_mode(64, SnapshotMode::Cow);
-```
-
-### 模式选择建议
-
-| 负载画像 | 推荐模式 |
-|---|---|
-| 高写入 + 低快照频率 | `Clone` |
-| 中写入 + 中快照频率 | `Cached` |
-| 高频借用快照或序列化 | `Cow` 配合 `snapshot_view()` |
-| 多次读取物化快照且中间写入较少 | `Cached` 配合 `shared_snapshot()` |
-
-## 一致性模型
-
-- 分片内操作是线性化可见的。
-- 快照重建保留目录读锁并按顺序获取分片读锁，在全部锁取得后形成覆盖 active 与 previous 分片的稳定视图。普通读取可继续，但遵守锁公平性；排队的写入或冷分片初始化仍可能延迟后续读取。有效的不可变缓存无需访问路由，数据与版本成对捕获。
-- 在线迁移期间，通过 active-first + previous-fallback 保证 key 可达性。
-- 事务按固定顺序获取涉及分片的写锁，采用悲观锁；读写集合不构成 MVCC 冲突检测。持锁操作中的回调不得重入同一个 map；淘汰通知在释放锁后执行，遵循上文单独说明的重入规则。
-- 事务中的用户代码发生 panic 时，已经执行的操作不会回滚；长度和快照缓存元数据会与实际存储内容保持一致。
-
-## 性能建议
-
-- 根据实际线程数与键分布运行竞争基准，再选择分片数量。
-- 延迟分片初始化可让内存更接近“按访问付费”。
-- 启用 Rayon 后，`IterBuilder::parallel(true)` 对至少 1024 项的输入并行过滤；该初始阈值尚未经过针对不同负载的调优。先过滤再截取结果，结果顺序与输入一致。过滤调用可以并发执行，`for_each` 回调仍按结果顺序串行执行。小输入或未启用 `rayon` 时顺序过滤。
-- 原子 get-or-create 路径优先使用 `get_or_insert_with` 或 `entry(...).or_insert_with(...)`，避免外部 check-then-insert 锁。
-- 快照密集型服务建议按真实键分布对比 `Cached` 与 `Cow`。
-- 非迁移状态的批量操作按实际修改分片汇总长度和版本更新，panic 展开时也会结算。快照版本是变更标记，不是逐操作计数器。
-
-## Serde 语义
-
-- 同步 map 支持直接 `Serialize` / `Deserialize`。
-- 不持久化 hasher 内部状态；反序列化时使用 `S::default()`。
-- 异步 map 使用 `async_snapshot_serializable().await` 进行序列化。同步序列化和异步包装器从已捕获视图借用条目并逐条输出。Cow 捕获及序列化避免键值 Clone，现有对象/数组格式继续兼容。
-
-## 示例与基准
-
-示例：
-- `examples/v210_rebalance.rs`
-- `examples/snapshot_mode_clone_demo.rs`
-- `examples/snapshot_mode_cached_demo.rs`
-- `examples/snapshot_mode_cow_demo.rs`
-- `examples/mixed_workload_snapshot_tradeoff_demo.rs`
-
-基准入口：
-- `benches/bench_main.rs`
-
-基准提前生成键并复用并发工作线程。计时批次包含屏障同步，每个线程执行 1000 次操作以摊薄同步成本。按维度抽样覆盖 1/2/4/8/16 线程、90% 热点键、16 字节/4 KiB 值、10%/50% 写入以及全部快照模式，避免执行完整笛卡尔积。拥有所有权的迭代与共享快照句柄分别测量。
+在仓库根目录执行以下命令。Criterion 测量批次耗时与吞吐，`migration_access` 单独测量上一代数据的读取和删除。并发基准复用工作线程，还可使用 `concurrent_read_paths`、`concurrent_cached_snapshot`、`snapshot_modes` 和 `shared_snapshot` 等过滤条件。
 
 ```bash
-cargo bench --bench bench_main -- concurrent_mixed
-cargo bench --bench bench_main -- snapshot_modes
-cargo bench --bench bench_main -- shared_snapshot
-cargo bench --bench bench_main -- concurrent_read_paths
-cargo bench --bench bench_main -- concurrent_cached_snapshot
-cargo bench --all-features --bench bench_main -- snapshot_rebuild
-cargo bench --all-features --bench bench_main -- batch_mutations
+cargo bench --locked --bench bench_main -- concurrent_mixed
+cargo bench --locked --features async --bench bench_main -- batch_reads
+cargo bench --locked --features async --bench bench_main -- batch_mutations
+cargo bench --locked --features async --bench bench_main -- migration_access
+cargo bench --locked --all-features --bench bench_main -- snapshot_rebuild
 ```
 
-这些 Criterion 基准报告批次耗时和吞吐，不测量单次操作 p99 延迟、分配次数、内存峰值或迁移暂停上界；上述指标需要单独的负载观测。
+### 可复现的并发压测
 
-## 验证建议
-
-发布前或升级后建议执行：
+前三个示例的参数依次为并发数、每个线程或任务的操作数、键空间大小、分片数、热点百分比和随机种子。先填满键空间，再独立选择键和操作，读取、插入、删除的概率分别为 80%、10%、10%。热点百分比控制直接选择键 0 的概率，其余请求从整个键空间均匀取样。种子可以复现各线程或任务的请求序列，并发执行顺序仍可能变化。
 
 ```bash
-cargo fmt --all
-cargo test --all-features
-cargo check --all-features
+cargo run --locked --release --example stress_test -- 8 100000 10000 64 0 42
+cargo run --locked --release --features async --example stress_test_async -- 8 100000 10000 64 0 42
+cargo run --locked --release --example stress_test_mixed -- 16 50000 100 16 90 42
+cargo run --locked --release --features advanced --example stress_test_transaction
 ```
 
-## 当前边界
+每轮混合压测都校验返回值、实际新增和删除数、最终长度及快照键唯一性。JSON 吞吐包含请求生成和循环内校验。每个线程或任务最多采样 4,096 次调用，延迟包含计时开销。事务示例在调整分片数量期间让不同线程以相反顺序写入成对的键，检查快照能否同时看到一对更新。
 
-- 不是 lock-free；热点分片写压力仍可能串行化。
-- 捕获快照需要路由及有序分片读锁。Cow 视图在释放 map 锁后遍历，并持有旧分片分配。写入这些分片会产生复制成本，包含用户自定义 Clone 的工作量。物化快照还会分配全 map 的条目向量。
-- 容量淘汰须显式配置，在维护边界收敛；估算权重不含分配器开销和 Cow 旧版本。TTL/Custom 执行仍不支持，详见[容量淘汰](#容量淘汰未发布)。
-- 尚未实现锁耗时采集；`lock_profiles()` 不提供实测的锁竞争数据。
-- 迁移时间预算在安全条目边界检查。用户 Hash/Clone/Drop 和锁等待可能造成超时，请结合 `budget_overruns` 与 `max_pause_ns` 实测值选择批次大小。后台 worker 由调用者指定目标分片数。
+### 迁移诊断
 
-## License
+最后一个参数为暂停预算，单位为纳秒。传入 0 时关闭时间限制，每批最多搬迁 128 条。省略该参数时，压测程序默认使用 50,000 纳秒预算。
 
-双许可证：
-- [MIT](LICENSE-MIT)
-- [Apache-2.0](LICENSE-APACHE)
+```bash
+cargo run --locked --release --features async --example roadmap_ab_bench -- migration sync 16384 1 7 cow 0
+cargo run --locked --release --features async --example roadmap_ab_bench -- migration async 16384 1 7 cow 0
+```
 
-你可以任选其一。
+分配和复制计数采用独立轮次。请求分配字节数不能代表内存峰值。建议在空闲机器上使用相同的构建参数和输入，按 A1/B1/B2/A2 顺序交替运行基线和候选版本，先检查基线波动再判断耗时变化。
 
-## 免责声明
+## 验证
 
-- README 中的基准和性能描述仅作参考，不构成性能承诺。
-- 生产使用前请务必基于真实负载完成延迟、吞吐与内存验证。
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo test --locked --all-features --doc -- --include-ignored
+bash scripts/verify_feature_matrix.sh
+cargo doc --locked --all-features --no-deps
+```
+
+## 许可证
+
+可任选 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。

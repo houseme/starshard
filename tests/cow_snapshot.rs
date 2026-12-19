@@ -161,6 +161,42 @@ fn removing_absent_keys_never_detaches_a_retained_cow_shard() {
 }
 
 #[test]
+fn sync_bulk_removal_prepares_both_generations_before_committing() {
+    for drain in [false, true] {
+        if drain && !cfg!(feature = "lifecycle") {
+            continue;
+        }
+        let map = map(SnapshotMode::Cow);
+        let copies = Arc::new(AtomicUsize::new(0));
+        let previous = Value::new(10, &copies);
+        let panic = previous.panic_on_clone.clone();
+        map.insert(0, previous);
+        map.start_rebalance_online(8).unwrap();
+        map.insert(1, Value::new(20, &copies));
+        let old = map.snapshot_view();
+        panic.store(true, Ordering::Relaxed);
+        let remove_all = || {
+            #[cfg(feature = "lifecycle")]
+            if drain {
+                assert_eq!(map.drain().count(), 2);
+                return;
+            }
+            map.clear();
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(remove_all)).is_err());
+        let current = map.snapshot_view();
+        assert_eq!(map.len(), 2);
+        assert_eq!(current.version(), old.version());
+        assert_eq!(entries(&current), entries(&old));
+        assert_eq!(map.rebalance_status().state, "migrating");
+        remove_all();
+        assert_eq!(map.rebalance_status().state, "idle");
+        assert!(map.is_empty());
+        assert_eq!(entries(&old), vec![(0, 10), (1, 20)]);
+    }
+}
+
+#[test]
 fn cow_detach_panic_keeps_data_length_and_version() {
     let map = map(SnapshotMode::Cow);
     let copies = Arc::new(AtomicUsize::new(0));
@@ -350,4 +386,55 @@ async fn async_drain_prepares_all_cow_copies_before_removing_any_entry() {
     assert_eq!(map.drain().await.count(), 2);
     assert!(map.is_empty().await);
     assert_eq!(entries(&old), vec![(0, 10), (1, 20)]);
+}
+
+#[test]
+fn removing_from_previous_does_not_copy_an_unrelated_active_shard() {
+    let map = map(SnapshotMode::Cow);
+    let copies = Arc::new(AtomicUsize::new(0));
+    map.insert(0, Value::new(10, &copies));
+    map.insert(1, Value::new(20, &copies));
+    map.start_rebalance_online(8).unwrap();
+    let active = Value::new(30, &copies);
+    active.panic_on_clone.store(true, Ordering::Relaxed);
+    map.insert(8, active);
+    let old = map.snapshot_view();
+
+    assert_eq!(map.remove(&0).unwrap().number, 10);
+    assert_eq!(map.batch_remove([1, 1]), 1);
+    assert_eq!(map.initialized_shards(), 1);
+    assert_eq!(copies.load(Ordering::Relaxed), 2);
+    assert_eq!(map.len(), 1);
+    map.advance_rebalance(4);
+    assert_eq!(entries(&old), vec![(0, 10), (1, 20), (8, 30)]);
+    assert_eq!(entries(&map.snapshot_view()), vec![(8, 30)]);
+    assert_ne!(old.version(), map.snapshot_view().version());
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_removing_from_previous_does_not_copy_an_unrelated_active_shard() {
+    let map = starshard::AsyncShardedHashMap::with_shards_and_hasher_and_snapshot_mode(
+        4,
+        Identity::default(),
+        SnapshotMode::Cow,
+    );
+    let copies = Arc::new(AtomicUsize::new(0));
+    map.insert(0, Value::new(10, &copies)).await;
+    map.insert(1, Value::new(20, &copies)).await;
+    map.start_rebalance_online(8).await.unwrap();
+    let active = Value::new(30, &copies);
+    active.panic_on_clone.store(true, Ordering::Relaxed);
+    map.insert(8, active).await;
+    let old = map.snapshot_view().await;
+
+    assert_eq!(map.remove(&0).await.unwrap().number, 10);
+    assert_eq!(map.batch_remove([1, 1]).await, 1);
+    assert_eq!(map.initialized_shards().await, 1);
+    assert_eq!(copies.load(Ordering::Relaxed), 2);
+    assert_eq!(map.len().await, 1);
+    map.advance_rebalance(4).await;
+    assert_eq!(entries(&old), vec![(0, 10), (1, 20), (8, 30)]);
+    assert_eq!(entries(&map.snapshot_view().await), vec![(8, 30)]);
+    assert_ne!(old.version(), map.snapshot_view().await.version());
 }

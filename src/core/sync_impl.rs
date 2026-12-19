@@ -177,16 +177,18 @@ where
 
     /// Number of allocated active shard slots.
     pub fn initialized_shards(&self) -> usize {
+        self.initialized_shard_counts().0
+    }
+
+    fn initialized_shard_counts(&self) -> (usize, usize) {
         let _routing = std_read_guard(&self.routing_lock, "routing");
-        std_read_guard(&self.shards, "shards")
-            .iter()
-            .flatten()
-            .count()
+        let slots = std_read_guard(&self.shards, "shards");
+        (slots.iter().flatten().count(), slots.len())
     }
 
     // Every caller must pin routing before calculating an index or using a shard.
-    fn shard_index<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
-        (self.hasher.hash_one(key) % self.shard_count() as u64) as usize
+    fn shard_index(&self, hash: u64) -> usize {
+        (hash % self.shard_count() as u64) as usize
     }
 
     fn get_or_init_shard(&self, index: usize) -> StdShard<K, V, S> {
@@ -204,28 +206,47 @@ where
             .clone()
     }
 
-    fn previous_shard<Q: Hash + ?Sized>(&self, key: &Q) -> Option<StdShard<K, V, S>> {
+    // Only a previous-generation hit can justify creating a cold destination
+    // for a conditional update. Pin the empty slot through the probe, then
+    // recheck under the normal active-before-previous write locks on a hit.
+    fn shard_for_update<Q>(&self, key: &Q, hash: u64) -> Option<StdShard<K, V, S>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let index = self.shard_index(hash);
+        let slots = std_read_guard(&self.shards, "shards");
+        if let Some(shard) = &slots[index] {
+            return Some(shard.clone());
+        }
+        let previous = self.previous_shard(hash)?;
+        if !std_read_guard(&previous, "previous_probe").contains_key(key) {
+            return None;
+        }
+        drop(slots);
+        Some(self.get_or_init_shard(index))
+    }
+
+    fn previous_shard(&self, hash: u64) -> Option<StdShard<K, V, S>> {
         let count = self.previous_shard_count.load(Ordering::Relaxed);
         if count == 0 {
             return None;
         }
-        let index = (self.hasher.hash_one(key) % count as u64) as usize;
+        let index = (hash % count as u64) as usize;
         std_read_guard(&self.previous_shards, "previous_shards")
             .as_ref()
             .and_then(|slots| slots[index].clone())
     }
 
     // Active shard is locked first. Promotion is a physical move, not a new key.
-    fn promote_previous<Q>(&self, key: &Q, active: &mut ShardData<K, V, S>)
+    fn promote_previous<Q>(&self, key: &Q, hash: u64, active: &mut ShardData<K, V, S>)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        if let Some(shard) = self.previous_shard(key) {
+        if let Some(shard) = self.previous_shard(hash) {
             let mut previous = std_write_guard(&shard, "previous_shard");
-            if previous.contains_key(key) {
-                promote_entry(active, &mut previous, key);
-            }
+            promote_entry(active, &mut previous, key);
         }
     }
 
@@ -365,9 +386,10 @@ where
         value: V,
         #[cfg(feature = "lifecycle")] retired: &mut Vec<V>,
     ) -> Option<V> {
-        let shard = self.get_or_init_shard(self.shard_index(&key));
+        let hash = self.hasher.hash_one(&key);
+        let shard = self.get_or_init_shard(self.shard_index(hash));
         let mut guard = std_write_guard(&shard, "insert");
-        self.promote_previous(&key, &mut guard);
+        self.promote_previous(&key, hash, &mut guard);
         let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
         self.tracked_insert(
             &mut mutation,
@@ -402,8 +424,9 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        let hash = self.hasher.hash_one(key);
         let slots = std_read_guard(&self.shards, "shards");
-        if let Some(shard) = slots[self.shard_index(key)].as_ref().cloned() {
+        if let Some(shard) = slots[self.shard_index(hash)].as_ref().cloned() {
             drop(slots);
             let active = std_read_guard(&shard, "read");
             if let Some(value) = active.get(key) {
@@ -411,7 +434,7 @@ where
             }
             // Keep active locked through fallback so a concurrent promotion
             // cannot move the entry behind this lookup.
-            let Some(previous) = self.previous_shard(key) else {
+            let Some(previous) = self.previous_shard(hash) else {
                 return self.tracked_read(key, None, read);
             };
             let guard = std_read_guard(&previous, "previous_read");
@@ -419,7 +442,7 @@ where
         } else {
             // Keep directory read access until fallback finishes, preventing a
             // writer from initializing an active destination and promoting it.
-            let Some(previous) = self.previous_shard(key) else {
+            let Some(previous) = self.previous_shard(hash) else {
                 return self.tracked_read(key, None, read);
             };
             let guard = std_read_guard(&previous, "previous_read");
@@ -477,25 +500,36 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        // A missing active slot can still hold data in the previous generation.
-        let shard = {
-            let slots = std_read_guard(&self.shards, "shards");
-            match slots[self.shard_index(key)].as_ref().cloned() {
-                Some(shard) => shard,
-                None if self.previous_shard_count.load(Ordering::Relaxed) == 0 => return None,
-                None => {
-                    drop(slots);
-                    self.get_or_init_shard(self.shard_index(key))
-                }
+        let hash = self.hasher.hash_one(key);
+        let slots = std_read_guard(&self.shards, "shards");
+        let shard = slots[self.shard_index(hash)].clone();
+        // Pin the active entry (or its empty slot) until fallback commits.
+        // Promoting just to delete could copy an unrelated retained shard.
+        let mut active = if let Some(shard) = &shard {
+            drop(slots);
+            Some(std_write_guard(shard, "remove"))
+        } else {
+            None
+        };
+        let previous;
+        let mut fallback;
+        let guard = match active.as_deref_mut() {
+            Some(data)
+                if self.previous_shard_count.load(Ordering::Relaxed) == 0
+                    || data.contains_key(key) =>
+            {
+                data
+            }
+            _ => {
+                previous = self.previous_shard(hash)?;
+                fallback = std_write_guard(&previous, "previous_remove");
+                &mut *fallback
             }
         };
-        let mut guard = std_write_guard(&shard, "remove");
-        self.promote_previous(key, &mut guard);
-        // An absent key must not copy a retained Cow shard or invoke its Clone.
-        if self.snapshot_mode == SnapshotMode::Cow && !guard.contains_key(key) {
+        if guard.is_retained() && !guard.contains_key(key) {
             return None;
         }
-        let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
+        let mut mutation = ShardMutation::new(guard, &self.total_len, &self.write_epoch);
         self.tracked_remove(
             &mut mutation,
             key,
@@ -550,9 +584,10 @@ where
         let mut retired = Vec::new();
         let value;
         let _routing = std_read_guard(&self.routing_lock, "routing");
-        let shard = self.get_or_init_shard(self.shard_index(&key));
+        let hash = self.hasher.hash_one(&key);
+        let shard = self.get_or_init_shard(self.shard_index(hash));
         let mut guard = std_write_guard(&shard, "get_or_insert");
-        self.promote_previous(&key, &mut guard);
+        self.promote_previous(&key, hash, &mut guard);
         if let Some(value) = self.tracked_read(&key, guard.get(&key), Clone::clone) {
             return value;
         }
@@ -592,9 +627,14 @@ where
         let mut retired = Vec::new();
         let result;
         let _routing = std_read_guard(&self.routing_lock, "routing");
-        let shard = self.get_or_init_shard(self.shard_index(key));
+        let hash = self.hasher.hash_one(key);
+        let Some(shard) = self.shard_for_update(key, hash) else {
+            #[cfg(feature = "lifecycle")]
+            self.lifecycle.record_read(key, false);
+            return None;
+        };
         let mut guard = std_write_guard(&shard, "compute");
-        self.promote_previous(key, &mut guard);
+        self.promote_previous(key, hash, &mut guard);
         result = self.tracked_read(key, guard.get(key), f)?;
         if let Some(value) = result.as_ref() {
             let stored_key = key.clone();
@@ -659,14 +699,10 @@ where
             self.enforce_eviction_limits();
             return inserted;
         }
-        let mut buckets: HashMap<usize, Vec<(K, V)>, FxBuildHasher> =
-            HashMap::with_hasher(FxBuildHasher);
-        for (key, value) in entries {
-            buckets
-                .entry(self.shard_index(&key))
-                .or_default()
-                .push((key, value));
-        }
+        let buckets =
+            helpers::group_by_shard(entries.into_iter(), self.shard_count(), |(key, _)| {
+                self.hasher.hash_one(key)
+            });
         let mut inserted = 0;
         for (index, entries) in buckets {
             let shard = self.get_or_init_shard(index);
@@ -720,11 +756,9 @@ where
             self.enforce_eviction_limits();
             return removed;
         }
-        let mut buckets: HashMap<usize, Vec<K>, FxBuildHasher> =
-            HashMap::with_hasher(FxBuildHasher);
-        for key in keys {
-            buckets.entry(self.shard_index(&key)).or_default().push(key);
-        }
+        let buckets = helpers::group_by_shard(keys.into_iter(), self.shard_count(), |key| {
+            self.hasher.hash_one(key)
+        });
         let mut removed = 0;
         for (index, keys) in buckets {
             let shard = std_read_guard(&self.shards, "shards")[index].clone();
@@ -732,9 +766,7 @@ where
                 continue;
             };
             let mut guard = std_write_guard(&shard, "batch_remove");
-            if self.snapshot_mode == SnapshotMode::Cow
-                && !keys.iter().any(|key| guard.contains_key(key))
-            {
+            if guard.is_retained() && !keys.iter().any(|key| guard.contains_key(key)) {
                 continue;
             }
             let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
@@ -762,30 +794,55 @@ where
         let mut result = vec![None; keys.len()];
         let _routing = std_read_guard(&self.routing_lock, "routing");
         if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
-            for (position, key) in keys.iter().enumerate() {
-                result[position] = self.read_inner(key, Clone::clone);
+            // Pin empty slots as well as initialized shards. Keep the active
+            // read guard until fallback finishes so promotion cannot hide a key.
+            for (chunk, output) in keys
+                .chunks(helpers::MIGRATION_READ_CHUNK)
+                .zip(result.chunks_mut(helpers::MIGRATION_READ_CHUNK))
+            {
+                let slots = std_read_guard(&self.shards, "batch_slots");
+                let previous = std_read_guard(&self.previous_shards, "batch_previous");
+                let previous = previous
+                    .as_ref()
+                    .expect("routing pins the previous directory");
+                for (key, out) in chunk.iter().zip(output) {
+                    let hash = self.hasher.hash_one(key);
+                    let active;
+                    if let Some(shard) = &slots[(hash % slots.len() as u64) as usize] {
+                        active = std_read_guard(shard, "batch_get");
+                        if let Some(value) = active.get(key) {
+                            *out = self.tracked_read(key, Some(value), Clone::clone);
+                            continue;
+                        }
+                    }
+                    let fallback;
+                    let value =
+                        if let Some(shard) = &previous[(hash % previous.len() as u64) as usize] {
+                            fallback = std_read_guard(shard, "batch_get");
+                            fallback.get(key)
+                        } else {
+                            None
+                        };
+                    *out = self.tracked_read(key, value, Clone::clone);
+                }
             }
             return result;
         }
-        let mut buckets: HashMap<usize, Vec<(usize, &K)>, FxBuildHasher> =
-            HashMap::with_hasher(FxBuildHasher);
-        for (index, key) in keys.iter().enumerate() {
-            buckets
-                .entry(self.shard_index(key))
-                .or_default()
-                .push((index, key));
-        }
-        for (index, keys) in buckets {
+        let buckets = helpers::group_by_shard(0..keys.len(), self.shard_count(), |&i| {
+            self.hasher.hash_one(&keys[i])
+        });
+        for (index, positions) in buckets {
             let shard = std_read_guard(&self.shards, "shards")[index].clone();
             if let Some(shard) = shard {
                 let guard = std_read_guard(&shard, "batch_get");
-                for (position, key) in keys {
+                for position in positions {
+                    let key = &keys[position];
                     result[position] = self.tracked_read(key, guard.get(key), Clone::clone);
                 }
             } else {
                 #[cfg(feature = "lifecycle")]
-                for (_, key) in keys {
-                    self.lifecycle.record_read(key, false);
+                for position in positions {
+                    self.lifecycle.record_read(&keys[position], false);
                 }
             }
         }
@@ -836,36 +893,45 @@ where
     pub fn clear(&self) {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        // Partial removals must retire outside routing if a later Cow detach panics.
-        let mut removed = Vec::new();
-        let routing = std_write_guard(&self.routing_lock, "routing_clear");
-        removed.reserve(self.len());
-        for shard in self.all_shards() {
-            let mut guard = std_write_guard(&shard, "clear");
-            let count = guard.len();
-            #[cfg(feature = "lifecycle")]
-            let ticket = self.lifecycle.mutation();
-            #[cfg(feature = "lifecycle")]
-            let start = removed.len();
-            removed.extend(guard.drain());
-            if count != 0 {
-                self.record_write(0, count);
-            }
-            #[cfg(feature = "lifecycle")]
-            {
-                for (key, _) in &removed[start..] {
-                    self.lifecycle.record_remove(key);
-                }
-                ticket.finish();
-            }
-        }
-        *std_write_guard(&self.previous_shards, "previous_clear") = None;
-        self.previous_shard_count.store(0, Ordering::Relaxed);
-        self.rebalance_tracker.finish();
-        drop(routing);
-        drop(removed);
+        drop(self.take_all());
         #[cfg(feature = "lifecycle")]
         self.enforce_eviction_limits();
+    }
+
+    fn take_all(&self) -> Vec<(K, V)> {
+        // Declare the output first so user destructors run outside the locks
+        // even if recording lifecycle metadata panics.
+        let mut items = Vec::new();
+        let _routing = std_write_guard(&self.routing_lock, "routing_drain");
+        let shards = self.all_shards();
+        items.reserve(self.len());
+        // Exclusive routing keeps the prepared allocations unique until drain.
+        // A later user Clone panic must not leave a partially emptied map.
+        if self.snapshot_mode == SnapshotMode::Cow {
+            for shard in &shards {
+                let mut guard = std_write_guard(shard, "prepare_drain");
+                let _: &mut HashMap<_, _, _> = &mut guard;
+            }
+        }
+        #[cfg(feature = "lifecycle")]
+        let ticket = self.lifecycle.mutation();
+        for shard in &shards {
+            items.extend(std_write_guard(shard, "drain").drain());
+        }
+        if !items.is_empty() {
+            self.record_write(0, items.len());
+        }
+        *std_write_guard(&self.previous_shards, "drain_previous") = None;
+        self.previous_shard_count.store(0, Ordering::Relaxed);
+        self.rebalance_tracker.finish();
+        #[cfg(feature = "lifecycle")]
+        {
+            for (key, _) in &items {
+                self.lifecycle.record_remove(key);
+            }
+            ticket.finish();
+        }
+        items
     }
 
     fn capture_view_data(&self, shards: &mut Vec<Arc<HashMap<K, V, S>>>) -> (u64, usize) {
@@ -1083,28 +1149,25 @@ where
         #[cfg(feature = "lifecycle")]
         let mut retired = Vec::new();
         let _routing = std_read_guard(&self.routing_lock, "routing_transaction");
+        let count = self.shard_count();
         let previous_count = self.previous_shard_count.load(Ordering::Relaxed);
-        let mut active_indices = Vec::new();
-        let mut previous_indices = Vec::new();
-        for op in &txn.ops {
-            let key = match op {
-                TxnOp::Read(key) | TxnOp::Write(key, _) | TxnOp::Remove(key) => key,
-            };
-            active_indices.push(self.shard_index(key));
-            if previous_count != 0 {
-                previous_indices.push((self.hasher.hash_one(key) % previous_count as u64) as usize);
-            }
-        }
-        active_indices.sort_unstable();
-        active_indices.dedup();
-        previous_indices.sort_unstable();
-        previous_indices.dedup();
+        // Routing stays pinned. Reuse these hashes across generations and
+        // during commit instead of calling user Hash again under shard locks.
+        let hashes: Vec<_> = txn
+            .ops
+            .iter()
+            .map(|op| self.hasher.hash_one(op.key()))
+            .collect();
+        let active_indices = helpers::transaction_indices(&hashes, count);
         // Resolve directory handles before holding any shard locks.
         let active: Vec<_> = active_indices
             .iter()
             .map(|&i| self.get_or_init_shard(i))
             .collect();
-        let previous: Vec<_> = {
+        let previous: Vec<_> = if previous_count == 0 {
+            Vec::new()
+        } else {
+            let previous_indices = helpers::transaction_indices(&hashes, previous_count);
             let directory = std_read_guard(&self.previous_shards, "previous_shards");
             previous_indices
                 .iter()
@@ -1124,23 +1187,19 @@ where
             .iter()
             .map(|(i, s)| (*i, std_write_guard(s, "transaction_previous")))
             .collect();
-        for op in txn.ops {
-            let key = match &op {
-                TxnOp::Read(key) | TxnOp::Write(key, _) | TxnOp::Remove(key) => key,
-            };
-            let index = self.shard_index(key);
+        for (op, hash) in txn.ops.into_iter().zip(hashes) {
+            let index = (hash % count as u64) as usize;
             let position = active_indices
                 .binary_search(&index)
-                .expect("routing pins transaction indices");
+                .expect("locked every routed shard");
             let active = &mut guards[position];
             if previous_count != 0 {
-                let previous_index = (self.hasher.hash_one(key) % previous_count as u64) as usize;
-                if let Some((_, previous)) = previous_guards
-                    .iter_mut()
-                    .find(|(i, _)| *i == previous_index)
-                    && previous.contains_key(key)
+                let previous_index = (hash % previous_count as u64) as usize;
+                if let Ok(i) =
+                    previous_guards.binary_search_by_key(&previous_index, |(index, _)| *index)
                 {
-                    promote_entry(active, previous, key);
+                    let previous = &mut previous_guards[i].1;
+                    promote_entry(active, previous, op.key());
                 }
             }
             match op {
@@ -1166,7 +1225,7 @@ where
                     );
                 }
                 TxnOp::Remove(key) => {
-                    if self.snapshot_mode == SnapshotMode::Cow && !active.contains_key(&key) {
+                    if active.is_retained() && !active.contains_key(&key) {
                         continue;
                     }
                     let mut mutation =
@@ -1204,35 +1263,40 @@ where
         #[cfg(feature = "lifecycle")]
         let mut retired = Vec::new();
         let _routing = std_read_guard(&self.routing_lock, "routing");
-        let shard = self.get_or_init_shard(self.shard_index(key));
-        let mut guard = std_write_guard(&shard, "cas");
-        self.promote_previous(key, &mut guard);
-        let current = guard.get(key);
-        #[cfg(feature = "lifecycle")]
-        self.lifecycle.record_read(key, current.is_some());
-        let result = match current {
-            Some(current) if current == expected => {
-                let stored_key = key.clone();
-                let stored_value = new.clone();
-                let mut mutation =
-                    ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-                self.retire_value(
-                    self.tracked_insert(
-                        &mut mutation,
-                        stored_key,
-                        stored_value,
+        let hash = self.hasher.hash_one(key);
+        let result = if let Some(shard) = self.shard_for_update(key, hash) {
+            let mut guard = std_write_guard(&shard, "cas");
+            self.promote_previous(key, hash, &mut guard);
+            let current = guard.get(key);
+            #[cfg(feature = "lifecycle")]
+            self.lifecycle.record_read(key, current.is_some());
+            match current {
+                Some(current) if current == expected => {
+                    let stored_key = key.clone();
+                    let stored_value = new.clone();
+                    let mut mutation =
+                        ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
+                    self.retire_value(
+                        self.tracked_insert(
+                            &mut mutation,
+                            stored_key,
+                            stored_value,
+                            #[cfg(feature = "lifecycle")]
+                            &mut retired,
+                        ),
                         #[cfg(feature = "lifecycle")]
                         &mut retired,
-                    ),
-                    #[cfg(feature = "lifecycle")]
-                    &mut retired,
-                );
-                CasResult::Success(new)
+                    );
+                    CasResult::Success(new)
+                }
+                Some(current) => CasResult::Failure(current.clone()),
+                None => CasResult::Failure(new),
             }
-            Some(current) => CasResult::Failure(current.clone()),
-            None => CasResult::Failure(new),
+        } else {
+            #[cfg(feature = "lifecycle")]
+            self.lifecycle.record_read(key, false);
+            CasResult::Failure(new)
         };
-        drop(guard);
         drop(_routing);
         #[cfg(feature = "lifecycle")]
         self.enforce_eviction_limits();
@@ -1250,29 +1314,35 @@ where
         #[cfg(feature = "lifecycle")]
         let mut retired = Vec::new();
         let _routing = std_read_guard(&self.routing_lock, "routing");
-        let shard = self.get_or_init_shard(self.shard_index(key));
-        let mut guard = std_write_guard(&shard, "cas_remove");
-        self.promote_previous(key, &mut guard);
-        let current = guard.get(key);
-        #[cfg(feature = "lifecycle")]
-        self.lifecycle.record_read(key, current.is_some());
-        let removed = if current == Some(expected) {
-            let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-            self.retire_value(
-                self.tracked_remove(
-                    &mut mutation,
-                    key,
+        let hash = self.hasher.hash_one(key);
+        let removed = if let Some(shard) = self.shard_for_update(key, hash) {
+            let mut guard = std_write_guard(&shard, "cas_remove");
+            self.promote_previous(key, hash, &mut guard);
+            let current = guard.get(key);
+            #[cfg(feature = "lifecycle")]
+            self.lifecycle.record_read(key, current.is_some());
+            if current == Some(expected) {
+                let mut mutation =
+                    ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
+                self.retire_value(
+                    self.tracked_remove(
+                        &mut mutation,
+                        key,
+                        #[cfg(feature = "lifecycle")]
+                        &mut retired,
+                    ),
                     #[cfg(feature = "lifecycle")]
                     &mut retired,
-                ),
-                #[cfg(feature = "lifecycle")]
-                &mut retired,
-            );
-            true
+                );
+                true
+            } else {
+                false
+            }
         } else {
+            #[cfg(feature = "lifecycle")]
+            self.lifecycle.record_read(key, false);
             false
         };
-        drop(guard);
         drop(_routing);
         #[cfg(feature = "lifecycle")]
         self.enforce_eviction_limits();
@@ -1321,27 +1391,30 @@ where
     pub fn shard_stats(&self) -> ShardStats {
         let _routing = std_read_guard(&self.routing_lock, "routing");
         let slots = std_read_guard(&self.shards, "shards");
-        let loads: Vec<_> = slots
-            .iter()
-            .flatten()
-            .map(|s| std_read_guard(s, "stats").len())
-            .collect();
+        let mut initialized = 0;
+        let mut empty = 0;
+        let mut max_load = 0;
+        let mut entries = 0;
+        for shard in slots.iter().flatten() {
+            let load = std_read_guard(shard, "stats").len();
+            initialized += 1;
+            empty += usize::from(load == 0);
+            max_load = max_load.max(load);
+            entries += load;
+        }
         ShardStats {
-            initialized: loads.len(),
+            initialized,
             total: slots.len(),
-            empty: loads.iter().filter(|&&n| n == 0).count(),
-            avg_load: if loads.is_empty() {
-                0.0
-            } else {
-                loads.iter().sum::<usize>() as f64 / loads.len() as f64
-            },
-            max_load: loads.into_iter().max().unwrap_or(0),
+            empty,
+            avg_load: entries as f64 / initialized.max(1) as f64,
+            max_load,
         }
     }
 
     /// Returns active shard allocation percentage.
     pub fn shard_utilization(&self) -> f64 {
-        self.shard_stats().utilization_percent()
+        let (initialized, total) = self.initialized_shard_counts();
+        (initialized as f64 / total as f64) * 100.0
     }
 
     /// Returns active shard lengths and capacities.
@@ -1390,29 +1463,8 @@ where
     /// Drains both generations while excluding concurrent map operations.
     #[cfg(feature = "lifecycle")]
     pub fn drain(&self) -> DrainIterator<K, V> {
-        #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        let mut items = Vec::new();
-        let _routing = std_write_guard(&self.routing_lock, "routing_drain");
-        items.reserve(self.len());
-        for shard in self.all_shards() {
-            let mut guard = std_write_guard(&shard, "drain");
-            let len = guard.len();
-            let ticket = self.lifecycle.mutation();
-            let start = items.len();
-            items.extend(guard.drain());
-            if len != 0 {
-                self.record_write(0, len);
-            }
-            for (key, _) in &items[start..] {
-                self.lifecycle.record_remove(key);
-            }
-            ticket.finish();
-        }
-        *std_write_guard(&self.previous_shards, "drain_previous") = None;
-        self.previous_shard_count.store(0, Ordering::Relaxed);
-        self.rebalance_tracker.finish();
-        drop(_routing);
+        let items = self.take_all();
         self.enforce_eviction_limits();
         DrainIterator { items, index: 0 }
     }

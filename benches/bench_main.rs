@@ -400,6 +400,103 @@ fn bench_snapshot_rebuild(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_batch_reads(c: &mut Criterion) {
+    let mut group = c.benchmark_group("batch_reads");
+    group.sample_size(30);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+    #[cfg(feature = "async")]
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    // A single shard, dense fan-out, repeated keys and sparse directories.
+    for (shards, count, distinct) in [
+        (1, 1024, 1024),
+        (64, 1024, 1024),
+        (64, 1024, 8),
+        (4096, 16, 16),
+    ] {
+        let keys: Vec<usize> = (0..count).map(|i| i % distinct).collect();
+        let entries = || (0..distinct).filter(|k| k % 4 != 0).map(|k| (k, k));
+        let name = format!("s{shards}_n{count}_keys{distinct}");
+        group.throughput(Throughput::Elements(count as u64));
+        let map = ShardedHashMap::new(shards);
+        map.batch_insert(entries());
+        group.bench_function(BenchmarkId::new("sync", &name), |b| {
+            b.iter(|| map.batch_get(black_box(&keys)));
+        });
+        #[cfg(feature = "async")]
+        {
+            let map = starshard::AsyncShardedHashMap::new(shards);
+            runtime.block_on(map.batch_insert(entries()));
+            group.bench_function(BenchmarkId::new("async", &name), |b| {
+                b.iter(|| runtime.block_on(map.batch_get(black_box(&keys))));
+            });
+        }
+    }
+    group.finish();
+}
+
+fn bench_migration_access(c: &mut Criterion) {
+    let keys: Vec<_> = (0..1024_usize).collect();
+    let entries = || keys.iter().map(|&key| (key, key));
+    let mut group = c.benchmark_group("migration_access");
+    group.sample_size(30);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+    group.throughput(Throughput::Elements(keys.len() as u64));
+    let setup = || {
+        let map = ShardedHashMap::with_snapshot_mode(17, SnapshotMode::Cow);
+        map.batch_insert(entries());
+        map.start_rebalance_online(31).unwrap();
+        map
+    };
+    let map = setup();
+    group.bench_function("sync_read_previous", |b| {
+        b.iter(|| map.batch_get(black_box(&keys)));
+    });
+    group.bench_function("sync_remove_previous", |b| {
+        b.iter_batched(
+            || (setup(), keys.clone()),
+            |(map, keys)| {
+                let removed = map.batch_remove(keys);
+                (map, removed)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    #[cfg(feature = "async")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let setup = || {
+            runtime.block_on(async {
+                let map = starshard::AsyncShardedHashMap::with_snapshot_mode(17, SnapshotMode::Cow);
+                map.batch_insert(entries()).await;
+                map.start_rebalance_online(31).await.unwrap();
+                map
+            })
+        };
+        let map = setup();
+        group.bench_function("async_read_previous", |b| {
+            b.iter(|| runtime.block_on(map.batch_get(black_box(&keys))));
+        });
+        group.bench_function("async_remove_previous", |b| {
+            b.iter_batched(
+                || (setup(), keys.clone()),
+                |(map, keys)| {
+                    let removed = runtime.block_on(map.batch_remove(keys));
+                    (map, removed)
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
 fn bench_batch_mutations(c: &mut Criterion) {
     let mut group = c.benchmark_group("batch_mutations");
     group.sample_size(20);
@@ -548,6 +645,8 @@ criterion_group!(
     bench_snapshot_modes,
     bench_shared_snapshots,
     bench_snapshot_rebuild,
+    bench_batch_reads,
+    bench_migration_access,
     bench_batch_mutations,
     bench_async_snapshot_rebuild,
     bench_async_batch_mutations,

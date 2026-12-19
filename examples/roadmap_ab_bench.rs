@@ -3,6 +3,8 @@
 //! Build: `cargo build --release --example roadmap_ab_bench --features async`.
 //! Run: `roadmap_ab_bench snapshot-write sync 4096 1000 3 cow`.
 //! Arguments: workload, sync|async, entries, iterations, samples, cow|cached|clone.
+//! For migration only, append max_pause_ns (default 50000). Use 0 for
+//! repeatable 128-entry batches with no clock-based cutoffs.
 //! Workloads: read, snapshot-hit, snapshot-write, snapshot-scan, shared-write,
 //! migration, background (candidate only). Async uses a current-thread runtime constructed before measurement.
 //!
@@ -178,7 +180,9 @@ mod adapter {
         }
     }
 
-    pub fn advance<const COUNT: bool>(map: &Map<COUNT>) {
+    pub fn advance<const COUNT: bool>(map: &Map<COUNT>, max_pause_ns: u64) {
+        #[cfg(roadmap_baseline)]
+        let _ = max_pause_ns;
         #[cfg(roadmap_baseline)]
         black_box(map.advance_rebalance(1));
         #[cfg(not(roadmap_baseline))]
@@ -186,13 +190,15 @@ mod adapter {
             map.advance_rebalance_with_options(&starshard::RebalanceOptions {
                 background: false,
                 batch_size: 128,
-                max_pause_ns: 50_000,
+                max_pause_ns,
             }),
         );
     }
 
     #[cfg(feature = "async")]
-    pub async fn async_advance<const COUNT: bool>(map: &AsyncMap<COUNT>) {
+    pub async fn async_advance<const COUNT: bool>(map: &AsyncMap<COUNT>, max_pause_ns: u64) {
+        #[cfg(roadmap_baseline)]
+        let _ = max_pause_ns;
         #[cfg(roadmap_baseline)]
         black_box(map.advance_rebalance(1).await);
         #[cfg(not(roadmap_baseline))]
@@ -200,7 +206,7 @@ mod adapter {
             map.advance_rebalance_with_options(&starshard::RebalanceOptions {
                 background: false,
                 batch_size: 128,
-                max_pause_ns: 50_000,
+                max_pause_ns,
             })
             .await,
         );
@@ -404,11 +410,15 @@ mod adapter {
     } else {
         "candidate_snapshot_view"
     };
-    pub const MIGRATION_BUDGET: &str = if cfg!(roadmap_baseline) {
-        "one_complete_source_shard_per_call"
-    } else {
-        "128_entries_or_50000ns_cooperative_per_call"
-    };
+    pub fn migration_budget(max_pause_ns: u64) -> String {
+        if cfg!(roadmap_baseline) {
+            "one_complete_source_shard_per_call".to_owned()
+        } else if max_pause_ns == 0 {
+            "128_entries_per_call_no_time_limit".to_owned()
+        } else {
+            format!("128_entries_or_{max_pause_ns}ns_cooperative_per_call")
+        }
+    }
 }
 
 struct Config {
@@ -419,6 +429,7 @@ struct Config {
     samples: usize,
     mode: SnapshotMode,
     mode_name: String,
+    max_pause_ns: u64,
 }
 
 impl Config {
@@ -455,8 +466,15 @@ impl Config {
                 .is_none_or(|arg| arg == "sync" || arg == "async"),
             "runtime must be sync or async"
         );
+        assert!(
+            args.len() <= 7 || (args.len() == 8 && workload == "migration"),
+            "max_pause_ns applies only to migration"
+        );
         let result = Self {
             workload: workload.into(),
+            max_pause_ns: args
+                .get(7)
+                .map_or(50_000, |s| s.parse().expect("invalid max_pause_ns")),
             asynchronous: args.get(2).is_some_and(|arg| arg == "async"),
             entries: number(3, 4096),
             iterations: number(4, 1000),
@@ -698,7 +716,7 @@ fn sync_migration(config: &Config) -> Measurements {
         map.start_rebalance_online(64).unwrap();
         while map.rebalance_status().state == "migrating" {
             let step = latency_pass.then(Instant::now);
-            adapter::advance(&map);
+            adapter::advance(&map, config.max_pause_ns);
             if let Some(step) = step {
                 latencies.push(step.elapsed().as_nanos());
             }
@@ -716,7 +734,7 @@ fn sync_migration(config: &Config) -> Measurements {
     map.start_rebalance_online(64).unwrap();
     let mut steps = 0;
     while map.rebalance_status().state == "migrating" {
-        adapter::advance(&map);
+        adapter::advance(&map, config.max_pause_ns);
         steps += 1;
     }
     let counts = finish_counts();
@@ -739,7 +757,7 @@ async fn async_migration(config: &Config) -> Measurements {
         map.start_rebalance_online(64).await.unwrap();
         while map.rebalance_status().state == "migrating" {
             let step = latency_pass.then(Instant::now);
-            adapter::async_advance(&map).await;
+            adapter::async_advance(&map, config.max_pause_ns).await;
             if let Some(step) = step {
                 latencies.push(step.elapsed().as_nanos());
             }
@@ -757,7 +775,7 @@ async fn async_migration(config: &Config) -> Measurements {
     map.start_rebalance_online(64).await.unwrap();
     let mut steps = 0;
     while map.rebalance_status().state == "migrating" {
-        adapter::async_advance(&map).await;
+        adapter::async_advance(&map, config.max_pause_ns).await;
         steps += 1;
     }
     let counts = finish_counts();
@@ -794,7 +812,7 @@ fn report(config: &Config, sample: usize, mut data: Measurements) {
             "latency_unit": if config.workload == "migration" { "advance_api_call" } else { "named_workload_cycle" },
             "latency_samples": data.latencies.len(), "p50_ns": quantile(50), "p95_ns": quantile(95), "p99_ns": quantile(99),
             "migration_elapsed_ns": (config.workload == "migration").then_some(data.elapsed_ns),
-            "migration_budget": adapter::MIGRATION_BUDGET,
+            "migration_budget": adapter::migration_budget(config.max_pause_ns),
             "counter_operations": data.counter_operations,
             "counter_operation_unit": if config.workload == "migration" { "advance_api_call" } else { "named_workload_cycle" },
             "counter_scope": if config.workload == "migration" { "full_migration_of_entries_steps_may_differ_from_timing_pass" } else { "16_separate_workload_cycles_after_warmup" },
