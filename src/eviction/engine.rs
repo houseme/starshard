@@ -237,9 +237,10 @@ pub(crate) struct EvictionCandidate<K> {
 }
 
 impl<K> EvictionCandidate<K> {
-    fn rank(&self, policy: CapacityPolicy) -> (u64, u64, u64) {
+    fn rank(&self, policy: CapacityPolicy, reuse_window: u64) -> (u64, u64, u64) {
         policy_rank(
             policy,
+            reuse_window,
             self.inserted,
             self.accessed,
             self.frequency,
@@ -248,15 +249,21 @@ impl<K> EvictionCandidate<K> {
     }
 }
 
-fn policy_rank(
+pub(crate) fn policy_rank(
     policy: CapacityPolicy,
+    reuse_window: u64,
     inserted: u64,
     accessed: u64,
     frequency: u64,
     incarnation: u64,
 ) -> (u64, u64, u64) {
     match policy {
-        CapacityPolicy::Lru => (accessed, inserted, incarnation),
+        CapacityPolicy::Lru => {
+            // Compare adjusted stamps, but validate against the original
+            // metadata. A scan can delay eviction, never pin a resident.
+            let bonus = if frequency > 1 { reuse_window } else { 0 };
+            (accessed.saturating_add(bonus), inserted, incarnation)
+        }
         CapacityPolicy::Lfu => (frequency, accessed, inserted),
         CapacityPolicy::Fifo => (inserted, 0, incarnation),
     }
@@ -267,16 +274,18 @@ fn policy_rank(
 /// A discarded candidate can never outrank the k better entries already seen.
 struct VictimSelection<K> {
     policy: CapacityPolicy,
+    reuse_window: u64,
     limit: usize,
     cutoff: Option<(u64, u64, u64)>,
     items: Vec<EvictionCandidate<K>>,
 }
 
 impl<K> VictimSelection<K> {
-    fn new(policy: CapacityPolicy, limit: usize, population: usize) -> Self {
+    fn new(policy: CapacityPolicy, reuse_window: u64, limit: usize, population: usize) -> Self {
         debug_assert!(limit > 0);
         Self {
             policy,
+            reuse_window,
             limit,
             cutoff: None,
             items: Vec::with_capacity(population.min(limit.saturating_mul(2))),
@@ -289,6 +298,7 @@ impl<K> VictimSelection<K> {
         if let Some(cutoff) = self.cutoff
             && policy_rank(
                 self.policy,
+                self.reuse_window,
                 entry.inserted,
                 accessed,
                 frequency,
@@ -308,10 +318,10 @@ impl<K> VictimSelection<K> {
             frequency,
         });
         if self.items.len() == self.limit.saturating_mul(2) {
-            let (_, worst, _) = self
-                .items
-                .select_nth_unstable_by_key(self.limit - 1, |c| c.rank(self.policy));
-            self.cutoff = Some(worst.rank(self.policy));
+            let (_, worst, _) = self.items.select_nth_unstable_by_key(self.limit - 1, |c| {
+                c.rank(self.policy, self.reuse_window)
+            });
+            self.cutoff = Some(worst.rank(self.policy, self.reuse_window));
             self.items.truncate(self.limit);
         }
     }
@@ -319,11 +329,12 @@ impl<K> VictimSelection<K> {
     fn finish(mut self) -> Vec<EvictionCandidate<K>> {
         if self.items.len() > self.limit {
             self.items
-                .select_nth_unstable_by_key(self.limit, |c| c.rank(self.policy));
+                .select_nth_unstable_by_key(self.limit, |c| c.rank(self.policy, self.reuse_window));
             self.items.truncate(self.limit);
         }
         // Callback order is observable even when selection uses partial ranks.
-        self.items.sort_unstable_by_key(|c| c.rank(self.policy));
+        self.items
+            .sort_unstable_by_key(|c| c.rank(self.policy, self.reuse_window));
         self.items
     }
 }
@@ -835,6 +846,7 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         let epoch = self.epoch.load(Ordering::Acquire);
         let mut candidates = VictimSelection::new(
             policy,
+            configured.options.reuse_window,
             limit.unwrap_or(usize::MAX),
             configured.entries.load(Ordering::Relaxed),
         );
@@ -874,6 +886,7 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
                     let frequency = entry.frequency.load(Ordering::Relaxed);
                     let rank = policy_rank(
                         policy,
+                        configured.options.reuse_window,
                         entry.inserted,
                         accessed,
                         frequency,
@@ -921,6 +934,7 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         let keys = keys.into_iter();
         let mut candidates = VictimSelection::new(
             policy,
+            configured.options.reuse_window,
             excess,
             keys.size_hint()
                 .0
@@ -1452,7 +1466,7 @@ mod tests {
             let minimum = state.minimum_candidate(policy).unwrap();
             let full = state.candidates(policy, None);
             assert_eq!(minimum.key, full[0].key);
-            assert_eq!(minimum.rank(policy), full[0].rank(policy));
+            assert_eq!(minimum.rank(policy, 0), full[0].rank(policy, 0));
             assert!(state.validate(&minimum));
         }
         state.mark_dirty();

@@ -174,6 +174,7 @@ type EntryWeigher<K, V> = std::sync::Arc<dyn Fn(&K, &V) -> usize + Send + Sync>;
 pub struct EvictionOptions<K, V> {
     config: EvictionConfig,
     policy: Option<CapacityPolicy>,
+    pub(crate) reuse_window: u64,
     memory_budget: Option<usize>,
     weigher: Option<EntryWeigher<K, V>>,
 }
@@ -184,6 +185,7 @@ impl<K, V> EvictionOptions<K, V> {
         Self {
             config,
             policy: None,
+            reuse_window: 0,
             memory_budget: None,
             weigher: None,
         }
@@ -194,6 +196,19 @@ impl<K, V> EvictionOptions<K, V> {
     /// Unsupported TTL/custom legacy policies remain errors even with an override.
     pub fn with_policy(mut self, policy: CapacityPolicy) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Give reused entries a bounded recency advantage during LRU eviction.
+    ///
+    /// A second access (including a replacement) adds `events` to the entry's
+    /// last access stamp for ranking only. The clock advances on hits and
+    /// writes. Further hits refresh the same advantage without accumulating it.
+    /// This can protect hot keys during a scan at the cost of slower adaptation
+    /// to a new hot set. Zero (the default) preserves ordinary LRU. FIFO and LFU
+    /// ignore this option. Entry and weight limits always apply.
+    pub fn with_lru_reuse_window(mut self, events: u64) -> Self {
+        self.reuse_window = events;
         self
     }
 
@@ -252,6 +267,7 @@ impl<K, V> Clone for EvictionOptions<K, V> {
         Self {
             config: self.config.clone(),
             policy: self.policy,
+            reuse_window: self.reuse_window,
             memory_budget: self.memory_budget,
             weigher: self.weigher.clone(),
         }
