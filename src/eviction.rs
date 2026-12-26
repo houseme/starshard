@@ -1,12 +1,12 @@
 //! Version 0.9.0: Eviction, Metrics, and Advanced Iteration Support
 //!
 //! Capacity policies, logical entry budgets, operation metrics, and maintenance.
-//! Time-based expiration is deliberately separate from capacity eviction.
+//! Use [TTL maps](crate::ttl) for per-entry deadlines combined with these limits.
 
 mod engine;
 pub(crate) mod scheduler;
 
-pub(crate) use engine::LifecycleState;
+pub(crate) use engine::{LifecycleState, policy_rank};
 #[cfg(feature = "async")]
 pub use scheduler::AsyncEvictionHandle;
 pub use scheduler::{
@@ -176,7 +176,7 @@ pub struct EvictionOptions<K, V> {
     policy: Option<CapacityPolicy>,
     pub(crate) reuse_window: u64,
     memory_budget: Option<usize>,
-    weigher: Option<EntryWeigher<K, V>>,
+    pub(crate) weigher: Option<EntryWeigher<K, V>>,
 }
 
 impl<K, V> EvictionOptions<K, V> {

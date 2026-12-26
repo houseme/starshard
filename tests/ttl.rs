@@ -234,3 +234,143 @@ fn cleanup_preserves_the_timer_if_removal_hashing_panics() {
     assert_eq!(map.clean_expired(1), 1);
     assert_eq!(map.snapshot().version, 2);
 }
+
+fn limits() -> starshard::EvictionOptions<u64, usize> {
+    starshard::EvictionOptions::new(starshard::EvictionConfig {
+        max_entries: Some(2),
+        background_enabled: false,
+        ..Default::default()
+    })
+    .with_memory_budget(6, |_, value| *value)
+}
+
+#[test]
+fn expiration_precedes_capacity_and_removal_is_reported_once_outside_locks() {
+    use starshard::ttl::RemovalCause::*;
+    let (now, advance) = clock();
+    let map = TtlMap::try_with_clock_and_eviction(7, now, limits()).unwrap();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let reader = map.clone();
+    map.set_removal_callback(move |k, v, why| {
+        reader.snapshot();
+        sink.lock().unwrap().push((*k, *v, why));
+    });
+    map.insert(1, 3, TTL * 3).unwrap();
+    map.insert(2, 3, TTL).unwrap();
+    advance(10);
+    map.insert(3, 3, TTL).unwrap();
+    assert_eq!(map.snapshot().version, 4);
+    assert_eq!(map.get_and_refresh(&1, TTL * 4), Ok(Some(3)));
+    assert_eq!(map.snapshot().version, 4);
+    map.insert(4, 3, TTL).unwrap();
+    assert_eq!(map.remove(&1), Some(3));
+    advance(20);
+    assert_eq!(map.remove(&4), None);
+    assert_eq!(map.clean_expired(50), 0);
+    assert_eq!(map.snapshot().version, 8);
+    let stats = map.ttl_stats();
+    assert_eq!((stats.expired, stats.evicted, stats.removed), (2, 1, 1));
+    assert_eq!((stats.entries, stats.estimated_weight), (0, 0));
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            (2, 3, Expired),
+            (3, 3, Capacity),
+            (1, 3, Explicit),
+            (4, 3, Expired)
+        ]
+    );
+    map.clear_removal_callback();
+}
+
+#[test]
+fn weighted_replacement_and_sliding_expiry_keep_one_timer() {
+    let (now, advance) = clock();
+    let map = TtlMap::try_with_clock_and_eviction(2, now, limits()).unwrap();
+    map.insert(1, 2, TTL).unwrap();
+    map.insert(2, 3, TTL).unwrap();
+    assert_eq!(map.insert(1, 4, TTL), Ok(Some(2)));
+    assert_eq!(map.get(&2), None);
+    assert_eq!(map.ttl_stats().estimated_weight, 4);
+    advance(9);
+    assert_eq!(map.refresh(&1, TTL), Ok(true));
+    advance(10);
+    assert_eq!(map.clean_expired(100), 0);
+    assert_eq!(map.get(&1), Some(4));
+    map.set_removal_callback(|_, _, _| panic!("listener"));
+    advance(19);
+    assert_eq!(map.get(&1), None);
+    assert_eq!(map.ttl_stats().callback_panics, 1);
+    assert_eq!(map.insert(1, 2, Duration::ZERO), Ok(None));
+    assert_eq!(map.ttl_stats().estimated_weight, 0);
+    assert_eq!(map.ttl_stats().expired, 2);
+    assert_eq!(map.insert(1, 2, TTL), Ok(None));
+    assert_eq!(map.refresh(&1, Duration::ZERO), Ok(true));
+    assert_eq!(map.ttl_stats().expired, 3);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn bounded_tokio_expiry_and_weight_survive_reinsertion() {
+    let (now, advance) = clock();
+    let map = starshard::ttl::AsyncTtlMap::try_with_clock_and_eviction(4, now, limits()).unwrap();
+    map.insert(1, 6, TTL).await.unwrap();
+    advance(10);
+    assert_eq!(map.insert(1, 4, TTL).await, Ok(None));
+    assert_eq!(map.get_and_refresh(&1, TTL * 2).await, Ok(Some(4)));
+    map.insert(2, 4, TTL).await.unwrap();
+    assert_eq!(map.remove(&1).await, None);
+    assert_eq!(map.remove(&2).await, Some(4));
+    let stats = map.ttl_stats().await;
+    assert_eq!(
+        (stats.expired, stats.evicted, stats.removed, stats.entries),
+        (1, 1, 1, 0)
+    );
+    assert_eq!(map.snapshot().await.version, 6);
+}
+
+#[test]
+fn bounded_ttl_uses_the_selected_policy_and_checks_limits_after_expiry() {
+    use starshard::{CapacityPolicy, EvictionConfig, EvictionOptions};
+    for policy in [
+        CapacityPolicy::Lru,
+        CapacityPolicy::Lfu,
+        CapacityPolicy::Fifo,
+    ] {
+        let (now, _) = clock();
+        let opts = EvictionOptions::new(EvictionConfig {
+            max_items_per_shard: Some(2),
+            background_enabled: false,
+            ..Default::default()
+        })
+        .with_policy(policy);
+        let cache = TtlMap::try_with_clock_and_eviction(1, now, opts).unwrap();
+        cache.insert(1, 10, TTL).unwrap();
+        cache.insert(2, 20, TTL).unwrap();
+        assert_eq!(cache.get(&1), Some(10));
+        assert_eq!(cache.get(&1), Some(10));
+        assert_eq!(cache.insert(2, 21, TTL), Ok(Some(20)));
+        assert_eq!(cache.insert(3, 30, TTL), Ok(None));
+        let victim = if policy == CapacityPolicy::Lfu { 3 } else { 1 };
+        assert_eq!(cache.get(&victim), None);
+        assert_eq!(cache.ttl_stats().entries, 2);
+        assert_eq!(cache.ttl_stats().evicted, 1);
+    }
+}
+
+#[test]
+fn ordinary_ttl_reports_superseded_expirations_and_only_live_deletes() {
+    let (now, advance) = clock();
+    let map = TtlMap::with_clock(1, now);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    map.set_removal_callback(move |_, v, reason| sink.lock().unwrap().push((*v, reason)));
+    map.insert(1, 1, TTL).unwrap();
+    advance(11);
+    map.insert(1, 2, TTL).unwrap();
+    map.insert(1, 3, TTL).unwrap();
+    assert_eq!(map.remove(&1), Some(3));
+    use starshard::ttl::RemovalCause::*;
+    assert_eq!(*events.lock().unwrap(), [(1, Expired), (3, Explicit)]);
+}
