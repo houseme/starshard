@@ -484,11 +484,11 @@ fn metadata_remove_and_retain_panics_retire_values_after_unlocking() {
             if equality {
                 fault.fail_eq.store(true, Ordering::Relaxed);
             } else {
-                // remove hashes routing, data, then metadata; retain's extraction
+                // remove reuses its routing hash before metadata. Retain's extraction
                 // invokes no user Hash before its metadata hook.
                 fault
                     .fail_hash
-                    .store(if retain { 1 } else { 3 }, Ordering::Relaxed);
+                    .store(if retain { 1 } else { 2 }, Ordering::Relaxed);
             }
             probe.armed.store(true, Ordering::Relaxed);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -543,7 +543,9 @@ fn metadata_read_failure_does_not_create_a_returned_value_under_lock() {
         if equality {
             fault.fail_eq.store(true, Ordering::Relaxed);
         } else {
-            fault.fail_hash.store(3, Ordering::Relaxed);
+            // A data hit reuses the routing hash. The second call is the
+            // policy hook, before any returned value is cloned.
+            fault.fail_hash.store(2, Ordering::Relaxed);
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| map.get(&key())));
         assert!(result.is_err());

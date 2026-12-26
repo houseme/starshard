@@ -577,7 +577,7 @@ where
                 if let Some(shard) = &shard {
                     drop(slots);
                     active = $guard!(self, LockTarget::Shard(index), shard, "read");
-                    if let Some(value) = active.get(key) {
+                    if let Some(value) = helpers::lookup(&active, key, hash) {
                         return self.tracked_read(key, Some(value), read);
                     }
                 }
@@ -588,7 +588,7 @@ where
                         &previous,
                         "previous_read"
                     );
-                    return self.tracked_read(key, guard.get(key), read);
+                    return self.tracked_read(key, helpers::lookup(&guard, key, hash), read);
                 }
                 self.tracked_read(key, None, read)
             }};
@@ -638,7 +638,7 @@ where
         self.read_inner(key, |_| ()).is_some()
     }
 
-    fn remove_inner<Q>(&self, key: &Q, removed: &mut Option<(K, V)>)
+    fn with_existing_shard<Q>(&self, key: &Q, edit: impl FnOnce(&mut ShardData<K, V, S>, u64))
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -647,14 +647,14 @@ where
         let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
         let shard = slots[self.shard_index(hash)].clone();
         // Pin the active entry (or its empty slot) until fallback commits.
-        // Promoting just to delete could copy an unrelated retained shard.
+        // Avoid promotion and detaching an unrelated retained Cow table.
         let mut active = if let Some(shard) = &shard {
             drop(slots);
             Some(write_lock!(
                 self,
                 LockTarget::Shard(self.shard_index(hash)),
                 shard,
-                "remove"
+                "write_existing"
             ))
         } else {
             None
@@ -677,7 +677,7 @@ where
                     self,
                     LockTarget::PreviousShard(_slot),
                     &previous,
-                    "previous_remove"
+                    "previous_write_existing"
                 );
                 &mut *fallback
             }
@@ -685,10 +685,24 @@ where
         if guard.is_retained() && !guard.contains_key(key) {
             return;
         }
+        edit(guard, hash);
+    }
+
+    fn detach_pair<Q>(
+        &self,
+        guard: &mut ShardData<K, V, S>,
+        key: &Q,
+        hash: u64,
+        removed: &mut Option<(K, V)>,
+    ) where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         #[cfg(feature = "lifecycle")]
         let ticket = self.lifecycle.mutation();
         // The caller owns the detached pair before any policy hook can panic.
-        *removed = ShardMutation::new(guard, &self.total_len, &self.write_epoch).remove_entry(key);
+        *removed =
+            ShardMutation::new(guard, &self.total_len, &self.write_epoch).remove_hashed(key, hash);
         #[cfg(feature = "lifecycle")]
         {
             if removed.is_some() {
@@ -712,21 +726,35 @@ where
         self.remove_pair(key).map(|(_, value)| value)
     }
 
-    pub(crate) fn remove_pair<Q>(&self, key: &Q) -> Option<(K, V)>
+    fn change_existing<Q, R>(
+        &self,
+        key: &Q,
+        edit: impl FnOnce(&mut ShardData<K, V, S>, u64, &mut Option<R>),
+    ) -> Option<R>
     where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        let mut removed = None;
+        let mut result = None;
         {
             let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
-            self.remove_inner(key, &mut removed);
+            self.with_existing_shard(key, |guard, hash| edit(guard, hash, &mut result));
         }
         #[cfg(feature = "lifecycle")]
         self.enforce_eviction_limits();
-        removed
+        result
+    }
+
+    pub(crate) fn remove_pair<Q>(&self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.change_existing(key, |guard, hash, removed| {
+            self.detach_pair(guard, key, hash, removed)
+        })
     }
 
     /// Returns the atomic length. In-flight operations may not yet be reflected.
@@ -774,6 +802,56 @@ where
     /// Alias of [`Self::get_or_insert_with`].
     pub fn compute_if_absent<F: FnOnce() -> V>(&self, key: K, f: F) -> V {
         self.get_or_insert_with(key, f)
+    }
+
+    /// Update an existing value in place once and return the callback's result.
+    ///
+    /// A miss returns `None` without creating a shard. The callback runs under
+    /// the write lock and must not reenter the map. A retained Cow view forces
+    /// a copy of the touched shard. Otherwise the update needs no value clone.
+    /// Every callback invocation invalidates cached snapshots, even on panic.
+    /// A panic preserves changes already made; it does not roll them back.
+    /// With lifecycle tracking a completed hit counts as a read and replacement.
+    pub fn update_with<Q, R>(&self, key: &Q, update: impl FnOnce(&mut V) -> R) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let result = self.change_existing(key, |guard, hash, result| {
+            ShardMutation::new(guard, &self.total_len, &self.write_epoch).update(
+                key,
+                hash,
+                update,
+                result,
+                #[cfg(feature = "lifecycle")]
+                &self.lifecycle,
+            );
+        });
+        #[cfg(feature = "lifecycle")]
+        if result.is_none() {
+            self.lifecycle.record_read(key, false);
+        }
+        result
+    }
+
+    /// Remove and return the stored pair if the predicate accepts it.
+    ///
+    /// The predicate runs once on a hit under the write lock and must not
+    /// reenter the map. Rejection itself does not detach a Cow shard or change
+    /// its version. As with `remove`, only successful removals affect metrics.
+    pub fn remove_if<Q>(&self, key: &Q, predicate: impl FnOnce(&K, &V) -> bool) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.change_existing(key, |guard, hash, removed| {
+            if guard
+                .get_key_value(key)
+                .is_some_and(|(k, v)| predicate(k, v))
+            {
+                self.detach_pair(guard, key, hash, removed);
+            }
+        })
     }
 
     /// Atomically updates a present value, or removes it when `f` returns None.
@@ -876,7 +954,9 @@ where
         if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
             let mut removed = 0;
             for key in keys {
-                self.remove_inner(&key, &mut pair);
+                self.with_existing_shard(&key, |guard, hash| {
+                    self.detach_pair(guard, &key, hash, &mut pair)
+                });
                 if let Some((_, value)) = pair.take() {
                     removed += 1;
                     self.retire_value(
@@ -958,7 +1038,7 @@ where
                             shard,
                             "batch_get"
                         );
-                        if let Some(value) = active.get(key) {
+                        if let Some(value) = helpers::lookup(&active, key, hash) {
                             *out = self.tracked_read(key, Some(value), Clone::clone);
                             continue;
                         }
@@ -972,7 +1052,7 @@ where
                                 shard,
                                 "batch_get"
                             );
-                            fallback.get(key)
+                            helpers::lookup(&fallback, key, hash)
                         } else {
                             None
                         };

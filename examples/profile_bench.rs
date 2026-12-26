@@ -3,12 +3,36 @@
 //! Compare identical flags except `advanced`, then compare off/on in one build.
 //! Timings are local diagnostics. The profiled operations should observe one
 //! shard, directory and routing acquisition per call.
+//! Append `alloc` for a separate allocation pass without throughput reporting.
+
+#[path = "diagnostics/allocations.rs"]
+mod allocations;
 
 use serde_json::json;
 use std::hint::black_box;
 use std::time::Instant;
 
 const KEYS: usize = 4096;
+
+// This example has its own counting allocator and a single test. Keep the
+// measurement apart from multi-threaded integration tests and initialization.
+#[cfg(all(test, feature = "async", feature = "advanced"))]
+#[tokio::test]
+async fn warmed_profiled_lookups_do_not_allocate_per_read() {
+    let map = starshard::AsyncShardedHashMap::new(1);
+    map.insert(1, 7).await;
+    map.enable_profiling(true);
+    for _ in 0..1024 {
+        assert_eq!(map.get(&1).await, Some(7));
+    }
+    allocations::begin();
+    for _ in 0..4096 {
+        assert_eq!(map.get(&1).await, Some(7));
+    }
+    let [calls, bytes, _] = allocations::finish();
+    assert!(calls < 8, "{calls} allocation requests for {bytes} bytes");
+    samples(map.lock_profile_details().await, true, 5120);
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -25,13 +49,21 @@ fn main() {
     let operations: usize = args
         .next()
         .map_or(1_000_000, |s| s.parse().expect("operation count"));
+    let count = match args.next().as_deref() {
+        Some("alloc") => true,
+        None => false,
+        _ => panic!("expected alloc or no fourth argument"),
+    };
     assert!(operations > 0 && args.next().is_none());
-    let (elapsed_ns, samples) = match backend.as_str() {
+    let (elapsed_ns, samples, allocation_counts) = match backend.as_str() {
         "sync" => {
             let map = starshard::ShardedHashMap::new(64);
             map.batch_insert((0..KEYS).map(|i| (i, i)));
             #[cfg(feature = "advanced")]
             map.enable_profiling(enabled);
+            if count {
+                allocations::begin();
+            }
             let start = Instant::now();
             for i in 0..operations {
                 let k = black_box(i % KEYS);
@@ -43,11 +75,12 @@ fn main() {
                 assert_eq!(value, Some(k));
             }
             let elapsed = start.elapsed().as_nanos();
+            let allocation_counts = count.then(allocations::finish);
             #[cfg(feature = "advanced")]
             let counts = samples(map.lock_profile_details(), enabled, operations);
             #[cfg(not(feature = "advanced"))]
             let counts = serde_json::Value::Null;
-            (elapsed, counts)
+            (elapsed, counts, allocation_counts)
         }
         #[cfg(feature = "async")]
         "async" => tokio::runtime::Builder::new_current_thread()
@@ -58,6 +91,9 @@ fn main() {
                 map.batch_insert((0..KEYS).map(|i| (i, i))).await;
                 #[cfg(feature = "advanced")]
                 map.enable_profiling(enabled);
+                if count {
+                    allocations::begin();
+                }
                 let start = Instant::now();
                 for i in 0..operations {
                     let k = black_box(i % KEYS);
@@ -69,11 +105,12 @@ fn main() {
                     assert_eq!(value, Some(k));
                 }
                 let elapsed = start.elapsed().as_nanos();
+                let allocation_counts = count.then(allocations::finish);
                 #[cfg(feature = "advanced")]
                 let counts = samples(map.lock_profile_details().await, enabled, operations);
                 #[cfg(not(feature = "advanced"))]
                 let counts = serde_json::Value::Null;
-                (elapsed, counts)
+                (elapsed, counts, allocation_counts)
             }),
         _ => panic!("expected sync or async (async requires --features async)"),
     };
@@ -81,8 +118,10 @@ fn main() {
         "{}",
         json!({
             "backend": backend, "advanced": cfg!(feature = "advanced"), "enabled": enabled,
-            "operations": operations, "elapsed_ns": elapsed_ns, "samples": samples,
-            "ops_per_second": operations as f64 * 1e9 / elapsed_ns as f64
+            "operations": operations, "elapsed_ns": (!count).then_some(elapsed_ns), "samples": samples,
+            "ops_per_second": (!count).then_some(operations as f64 * 1e9 / elapsed_ns as f64),
+            "allocation_calls": allocation_counts.map(|a| a[0]),
+            "requested_bytes": allocation_counts.map(|a| a[1])
         })
     );
 }

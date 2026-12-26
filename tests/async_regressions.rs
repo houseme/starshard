@@ -35,6 +35,49 @@ fn poll_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> std::task
     future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
 
+#[tokio::test]
+async fn uncontended_point_operations_yield_before_pinning_the_directory() {
+    use std::hash::Hash;
+    #[derive(Clone)]
+    struct Key(Arc<AtomicUsize>);
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, h: &mut H) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            h.write_u64(1);
+        }
+    }
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    impl Eq for Key {}
+
+    let key = Key(Arc::default());
+    let map = AsyncShardedHashMap::new(1);
+    map.insert(key.clone(), 1).await;
+    let mut yields = 0;
+    for n in 0..4096 {
+        key.0.store(0, Ordering::Relaxed);
+        let mut op = std::pin::pin!(async {
+            match n % 5 {
+                0 => assert_eq!(map.get(&key).await, Some(1)),
+                1 => assert_eq!(map.update_with(&key, |v| *v += 1).await, Some(())),
+                2 => assert_eq!(map.insert(key.clone(), 3).await, Some(2)),
+                3 => assert_eq!(map.remove(&key).await, Some(3)),
+                _ => assert_eq!(map.insert(key.clone(), 1).await, None),
+            }
+        });
+        if poll_once(op.as_mut()).is_pending() {
+            // Routing hashes the key only after acquiring the routing guard.
+            assert_eq!(key.0.load(Ordering::Relaxed), 0, "yield inside the route");
+            yields += 1;
+            op.await;
+        }
+    }
+    assert!(yields > 0, "the caller must still yield cooperatively");
+}
+
 /// Hold a shard through a public conditional update without blocking the test's
 /// executor. The release guard also unblocks the worker if an assertion panics.
 struct HeldShard {

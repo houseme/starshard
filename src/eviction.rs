@@ -369,8 +369,13 @@ impl AtomicMetrics {
     /// Create snapshot of current metrics
     #[tracing::instrument(skip(self), level = "trace")]
     pub fn snapshot(&self) -> MetricsStats {
-        let total_gets = self.gets.load(std::sync::atomic::Ordering::Relaxed);
-        let hits = self.hits.load(std::sync::atomic::Ordering::Relaxed);
+        self.snapshot_with_updates(0)
+    }
+
+    fn snapshot_with_updates(&self, updates: u64) -> MetricsStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        let total_gets = self.gets.load(Relaxed).wrapping_add(updates);
+        let hits = self.hits.load(Relaxed).wrapping_add(updates);
         let hit_rate = if total_gets > 0 {
             (hits as f64) / (total_gets as f64)
         } else {
@@ -378,7 +383,7 @@ impl AtomicMetrics {
         };
 
         MetricsStats {
-            total_inserts: self.inserts.load(std::sync::atomic::Ordering::Relaxed),
+            total_inserts: self.inserts.load(Relaxed).wrapping_add(updates),
             total_removes: self.removes.load(std::sync::atomic::Ordering::Relaxed),
             total_gets,
             hits,

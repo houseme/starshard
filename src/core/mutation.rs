@@ -105,6 +105,50 @@ where
         self.map.insert(key, value)
     }
 
+    // Keep the projected result in the caller's slot before invoking the
+    // weigher: on a policy panic its destructor runs after unlocking.
+    pub(crate) fn update<Q, R>(
+        &mut self,
+        key: &Q,
+        hash: u64,
+        update: impl FnOnce(&mut V) -> R,
+        result: &mut Option<R>,
+        #[cfg(feature = "lifecycle")] lifecycle: &crate::eviction::LifecycleState<K, V>,
+    ) where
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ?Sized,
+    {
+        // Like point reads, use the routing hash on hits. A shard with a
+        // differently seeded builder still needs its own lookup on a miss.
+        use hashbrown::hash_map::RawEntryMut;
+        let (_stored, value) = match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
+            RawEntryMut::Occupied(entry) => {
+                let (k, v) = entry.into_key_value();
+                (&*k, v)
+            }
+            RawEntryMut::Vacant(_) => match self.map.get_key_value_mut(key) {
+                Some(pair) => pair,
+                None => return,
+            },
+        };
+        #[cfg(feature = "lifecycle")]
+        let ticket = lifecycle.enabled().then(|| {
+            lifecycle.record_read(key, true);
+            lifecycle.mutation()
+        });
+        // An unwind can leave the value partially updated. Publish the epoch
+        // even then, and let the outer operation flag policy state for repair.
+        self.changed = true;
+        *result = Some(update(value));
+        #[cfg(feature = "lifecycle")]
+        if let Some(ticket) = ticket {
+            lifecycle.record_insert(lifecycle.prepare_insert(_stored, value), true);
+            ticket.finish();
+        } else {
+            lifecycle.record_plain_update();
+        }
+    }
+
     #[inline]
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
@@ -114,7 +158,22 @@ where
         self.map.remove(key)
     }
 
+    /// Reuse a point lookup's routing hash. A custom builder may require a
+    /// second probe, but only after the optimistic lookup misses.
+    pub(crate) fn remove_hashed<Q>(&mut self, key: &Q, hash: u64) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        use hashbrown::hash_map::RawEntryMut;
+        match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
+            RawEntryMut::Occupied(entry) => Some(entry.remove_entry()),
+            RawEntryMut::Vacant(_) => self.map.remove_entry(key),
+        }
+    }
+
     /// Detach the stored pair, preserving the key even for an equivalent lookup.
+    #[cfg(all(feature = "async", feature = "lifecycle"))]
     #[inline]
     pub(crate) fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
     where

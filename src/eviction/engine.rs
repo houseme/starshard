@@ -75,6 +75,9 @@ struct Timing {
 pub(crate) struct LifecycleState<K, V> {
     configured: OnceLock<Box<Configured<K, V>>>,
     metrics: AtomicMetrics,
+    // A plain in-place update counts as one hit and one replacement. Record
+    // it once so writers don't contend on three counters for one operation.
+    updates: AtomicU64,
     sequence: AtomicU64,
     epoch: AtomicU64,
     dirty_epoch: AtomicU64,
@@ -252,6 +255,7 @@ impl<K, V> LifecycleState<K, V> {
         Self {
             configured: OnceLock::new(),
             metrics: AtomicMetrics::default(),
+            updates: AtomicU64::new(0),
             sequence: AtomicU64::new(1),
             epoch: AtomicU64::new(1),
             dirty_epoch: AtomicU64::new(0),
@@ -366,13 +370,16 @@ impl<K, V> LifecycleState<K, V> {
     }
 
     pub(crate) fn metrics_snapshot(&self) -> MetricsStats {
-        let mut result = self.metrics.snapshot();
+        let mut result = self
+            .metrics
+            .snapshot_with_updates(self.updates.load(Ordering::Relaxed));
         result.last_evict_time = self.timing.lock().unwrap_or_else(|e| e.into_inner()).last;
         result
     }
 
     pub(crate) fn reset_metrics(&self) {
         self.metrics.reset();
+        self.updates.store(0, Ordering::Relaxed);
         self.callback_panics.store(0, Ordering::Relaxed);
         self.suppressed_callbacks.store(0, Ordering::Relaxed);
         *self.timing.lock().unwrap_or_else(|e| e.into_inner()) = Timing::default();
@@ -590,6 +597,10 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
             stripe.weight += prepared.weight as u128;
             configured.entries.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn record_plain_update(&self) {
+        self.updates.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_read<Q: Eq + Hash + ?Sized>(&self, key: &Q, hit: bool)

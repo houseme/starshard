@@ -16,9 +16,29 @@ use super::*;
 
 #[cfg(feature = "advanced")]
 type KeyGuard<'a, K, V, S> =
-    crate::profiling::Guard<'a, tokio::sync::OwnedRwLockWriteGuard<ShardData<K, V, S>>>;
+    crate::profiling::Guard<'a, tokio::sync::RwLockWriteGuard<'a, ShardData<K, V, S>>>;
 #[cfg(not(feature = "advanced"))]
-type KeyGuard<'a, K, V, S> = tokio::sync::OwnedRwLockWriteGuard<ShardData<K, V, S>>;
+type KeyGuard<'a, K, V, S> = tokio::sync::RwLockWriteGuard<'a, ShardData<K, V, S>>;
+
+// Routing already consumes cooperative budget. A point operation on a warm
+// slot should not yield again with routing pinned just to take a free lock.
+// On contention, immediately join Tokio's normal queue. No spin or retry
+// loop can delay a queued writer or consume time on a single-thread runtime.
+#[inline]
+async fn routed_read<T>(lock: &TokioRwLock<T>) -> tokio::sync::RwLockReadGuard<'_, T> {
+    match lock.try_read() {
+        Ok(guard) => guard,
+        Err(_) => lock.read().await,
+    }
+}
+
+#[inline]
+async fn routed_write<T>(lock: &TokioRwLock<T>) -> tokio::sync::RwLockWriteGuard<'_, T> {
+    match lock.try_write() {
+        Ok(guard) => guard,
+        Err(_) => lock.write().await,
+    }
+}
 
 // Observe the original lock future so Tokio's queue and cooperative budget
 // are preserved. A pending sample is retired by Drop even on cancellation.
@@ -355,7 +375,7 @@ where
         Q: Eq + Hash + ?Sized,
     {
         let index = self.shard_index(hash);
-        let slots = async_guard!(self, LockTarget::Directory, Read, self.shards.read());
+        let slots = async_guard!(self, LockTarget::Directory, Read, routed_read(&self.shards));
         if let Some(shard) = &slots[index] {
             return Some(shard.clone());
         }
@@ -364,7 +384,7 @@ where
             self,
             LockTarget::PreviousShard(_slot),
             Read,
-            previous.read()
+            routed_read(&previous)
         )
         .contains_key(key)
         {
@@ -385,7 +405,7 @@ where
             self,
             LockTarget::PreviousDirectory,
             Read,
-            self.previous_shards.read()
+            routed_read(&self.previous_shards)
         );
         Some((index, previous.as_ref()?.get(index)?.clone()?))
     }
@@ -403,12 +423,12 @@ where
 
     /// Lock active before previous, then promote the key without an await point.
     /// The caller holds routing and must finish its mutation before awaiting again.
-    async fn lock_key<Q>(
-        &self,
-        shard: AsyncShard<K, V, S>,
+    async fn lock_key<'a, Q>(
+        &'a self,
+        shard: &'a AsyncShard<K, V, S>,
         key: &Q,
         hash: u64,
-    ) -> KeyGuard<'_, K, V, S>
+    ) -> KeyGuard<'a, K, V, S>
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + Hash + ?Sized,
@@ -417,14 +437,14 @@ where
             self,
             LockTarget::Shard(self.shard_index(hash)),
             Write,
-            shard.write_owned()
+            routed_write(shard)
         );
         if let Some((_slot, previous)) = self.previous_shard(hash).await {
             let mut previous = async_guard!(
                 self,
                 LockTarget::PreviousShard(_slot),
                 Write,
-                previous.write()
+                routed_write(&previous)
             );
             promote_entry(&mut active, &mut previous, key);
         }
@@ -456,15 +476,15 @@ where
                 let _routing = $guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
                 let hash = self.hasher.hash_one(key);
                 let index = self.shard_index(hash);
-                let slots = $guard!(self, LockTarget::Directory, Read, self.shards.read());
+                let slots = $guard!(self, LockTarget::Directory, Read, routed_read(&self.shards));
                 let shard = slots[index].clone();
                 // Keep either the active guard or the empty slot pinned
                 // through fallback. A concurrent promotion cannot hide a key.
                 let active;
                 if let Some(shard) = &shard {
                     drop(slots);
-                    active = $guard!(self, LockTarget::Shard(index), Read, shard.read());
-                    if let Some(value) = active.get(key) {
+                    active = $guard!(self, LockTarget::Shard(index), Read, routed_read(shard));
+                    if let Some(value) = helpers::lookup(&active, key, hash) {
                         return observe(Some(value));
                     }
                 }
@@ -473,16 +493,16 @@ where
                         self,
                         LockTarget::PreviousShard(_slot),
                         Read,
-                        previous.read()
+                        routed_read(&previous)
                     );
-                    return observe(guard.get(key));
+                    return observe(helpers::lookup(&guard, key, hash));
                 }
                 observe(None)
             }};
         }
         #[cfg(feature = "advanced")]
         if self.profiling.enabled() {
-            return Box::pin(async { lookup!(async_guard) }).await;
+            return lookup!(async_guard);
         }
         lookup!(native_read)
     }
@@ -690,7 +710,8 @@ where
     #[tracing::instrument(skip(self), level = "trace")]
     async fn get_or_init_shard(&self, index: usize) -> AsyncShard<K, V, S> {
         if let Some(shard) =
-            async_guard!(self, LockTarget::Directory, Read, self.shards.read())[index].clone()
+            async_guard!(self, LockTarget::Directory, Read, routed_read(&self.shards))[index]
+                .clone()
         {
             return shard;
         }
@@ -752,7 +773,7 @@ where
     async fn insert_inner(&self, key: K, value: V, previous: &mut Option<V>) {
         let hash = self.hasher.hash_one(&key);
         let shard = self.get_or_init_shard(self.shard_index(hash)).await;
-        let mut guard = self.lock_key(shard, &key, hash).await;
+        let mut guard = self.lock_key(&shard, &key, hash).await;
         #[cfg(feature = "lifecycle")]
         let ticket = self.lifecycle.mutation();
         #[cfg(feature = "lifecycle")]
@@ -848,43 +869,59 @@ where
         self.remove_pair(key).await.map(|(_, value)| value)
     }
 
-    pub(crate) async fn remove_pair<Q>(&self, key: &Q) -> Option<(K, V)>
+    async fn change_existing<Q, R>(
+        &self,
+        key: &Q,
+        edit: impl FnOnce(&mut ShardData<K, V, S>, u64, &mut Option<R>),
+    ) -> Option<R>
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
         #[cfg(feature = "lifecycle")]
         let operation = self.lifecycle.mutation();
-        let mut removed = None;
+        let mut result = None;
         {
             let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
-            self.remove_inner(key, &mut removed).await;
+            self.with_existing_shard(key, |guard, hash| edit(guard, hash, &mut result))
+                .await;
         }
         #[cfg(feature = "lifecycle")]
         {
             self.enforce_eviction_limits().await;
             operation.finish();
         }
-        removed
+        result
     }
 
-    async fn remove_inner<Q>(&self, key: &Q, removed: &mut Option<(K, V)>)
+    pub(crate) async fn remove_pair<Q>(&self, key: &Q) -> Option<(K, V)>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.change_existing(key, |guard, hash, removed| {
+            self.detach_pair(guard, key, hash, removed)
+        })
+        .await
+    }
+
+    async fn with_existing_shard<Q>(&self, key: &Q, edit: impl FnOnce(&mut ShardData<K, V, S>, u64))
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
         let hash = self.hasher.hash_one(key);
-        let slots = async_guard!(self, LockTarget::Directory, Read, self.shards.read());
+        let slots = async_guard!(self, LockTarget::Directory, Read, routed_read(&self.shards));
         let shard = slots[self.shard_index(hash)].clone();
         // Pin the active entry (or its empty slot) until fallback commits.
-        // Promoting just to delete could copy an unrelated retained shard.
+        // Avoid promotion and detaching an unrelated retained Cow table.
         let mut active = if let Some(shard) = &shard {
             drop(slots);
             Some(async_guard!(
                 self,
                 LockTarget::Shard(self.shard_index(hash)),
                 Write,
-                shard.write()
+                routed_write(shard)
             ))
         } else {
             None
@@ -907,7 +944,7 @@ where
                     self,
                     LockTarget::PreviousShard(_slot),
                     Write,
-                    previous.write()
+                    routed_write(&previous)
                 );
                 &mut *fallback
             }
@@ -915,10 +952,24 @@ where
         if guard.is_retained() && !guard.contains_key(key) {
             return;
         }
+        edit(guard, hash);
+    }
+
+    fn detach_pair<Q>(
+        &self,
+        guard: &mut ShardData<K, V, S>,
+        key: &Q,
+        hash: u64,
+        removed: &mut Option<(K, V)>,
+    ) where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         #[cfg(feature = "lifecycle")]
         let ticket = self.lifecycle.mutation();
         // The caller owns the detached pair before any policy hook can panic.
-        *removed = ShardMutation::new(guard, &self.total_len, &self.write_epoch).remove_entry(key);
+        *removed =
+            ShardMutation::new(guard, &self.total_len, &self.write_epoch).remove_hashed(key, hash);
         #[cfg(feature = "lifecycle")]
         {
             if removed.is_some() {
@@ -1146,7 +1197,10 @@ where
             let mut count = 0;
             if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
                 for key in keys {
-                    self.remove_inner(&key, &mut pair).await;
+                    self.with_existing_shard(&key, |guard, hash| {
+                        self.detach_pair(guard, &key, hash, &mut pair)
+                    })
+                    .await;
                     if let Some((_, value)) = pair.take() {
                         count += 1;
                         #[cfg(feature = "lifecycle")]
@@ -1250,7 +1304,7 @@ where
                             Read,
                             shard.read()
                         );
-                        if let Some(value) = active.get(key) {
+                        if let Some(value) = helpers::lookup(&active, key, hash) {
                             #[cfg(feature = "lifecycle")]
                             self.lifecycle.record_read(key, true);
                             *out = Some(value.clone());
@@ -1266,7 +1320,7 @@ where
                                 Read,
                                 shard.read()
                             );
-                            fallback.get(key)
+                            helpers::lookup(&fallback, key, hash)
                         } else {
                             None
                         };
@@ -1318,6 +1372,69 @@ where
         results
     }
 
+    /// Update an existing value in place once and return the callback's result.
+    ///
+    /// A miss returns `None` without creating a shard. The callback runs under
+    /// the write lock and must not reenter the map. A retained Cow view forces
+    /// a copy of the touched shard. Otherwise the update needs no value clone.
+    /// Every callback invocation invalidates cached snapshots, even on panic.
+    /// A panic preserves changes already made; it does not roll them back.
+    /// With lifecycle tracking a completed hit counts as a read and replacement.
+    /// Cancellation before the callback leaves the value untouched. Once the
+    /// callback starts, no await precedes publication; maintenance may follow.
+    #[tracing::instrument(skip(self, key, update), level = "trace")]
+    pub async fn update_with<Q, R>(&self, key: &Q, update: impl FnOnce(&mut V) -> R) -> Option<R>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let result = self
+            .change_existing(key, |guard, hash, result| {
+                ShardMutation::new(guard, &self.total_len, &self.write_epoch).update(
+                    key,
+                    hash,
+                    update,
+                    result,
+                    #[cfg(feature = "lifecycle")]
+                    &self.lifecycle,
+                );
+            })
+            .await;
+        #[cfg(feature = "lifecycle")]
+        if result.is_none() {
+            self.lifecycle.record_read(key, false);
+        }
+        result
+    }
+
+    /// Remove and return the stored pair if the predicate accepts it.
+    ///
+    /// The predicate runs once on a hit under the write lock and must not
+    /// reenter the map. Rejection itself does not detach a Cow shard or change
+    /// its version. As with `remove`, only successful removals affect metrics.
+    /// No await separates the predicate from removal. Cancelling subsequent
+    /// capacity maintenance does not undo a committed removal.
+    #[tracing::instrument(skip(self, key, predicate), level = "trace")]
+    pub async fn remove_if<Q>(
+        &self,
+        key: &Q,
+        predicate: impl FnOnce(&K, &V) -> bool,
+    ) -> Option<(K, V)>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.change_existing(key, |guard, hash, removed| {
+            if guard
+                .get_key_value(key)
+                .is_some_and(|(k, v)| predicate(k, v))
+            {
+                self.detach_pair(guard, key, hash, removed);
+            }
+        })
+        .await
+    }
+
     /// Update value only if key is present; remove if closure returns None (async).
     ///
     /// The callback must not reenter this map or wait for another operation on it.
@@ -1358,7 +1475,7 @@ where
             self.lifecycle.record_read(key, false);
             return None;
         };
-        let mut guard = self.lock_key(shard, key, hash).await;
+        let mut guard = self.lock_key(&shard, key, hash).await;
         let old = guard.get(key);
         #[cfg(feature = "lifecycle")]
         self.lifecycle.record_read(key, old.is_some());
@@ -1442,7 +1559,7 @@ where
         let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
         let hash = self.hasher.hash_one(&key);
         let shard = self.get_or_init_shard(self.shard_index(hash)).await;
-        let mut guard = self.lock_key(shard, &key, hash).await;
+        let mut guard = self.lock_key(&shard, &key, hash).await;
         if let Some(value) = guard.get(&key) {
             #[cfg(feature = "lifecycle")]
             self.lifecycle.record_read(&key, true);
@@ -1739,7 +1856,7 @@ where
         let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
         let hash = self.hasher.hash_one(key);
         let result = if let Some(shard) = self.shard_for_update(key, hash).await {
-            let mut guard = self.lock_key(shard, key, hash).await;
+            let mut guard = self.lock_key(&shard, key, hash).await;
             let current = guard.get(key);
             #[cfg(feature = "lifecycle")]
             self.lifecycle.record_read(key, current.is_some());
@@ -1810,7 +1927,7 @@ where
         let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
         let hash = self.hasher.hash_one(key);
         let removed = if let Some(shard) = self.shard_for_update(key, hash).await {
-            let mut guard = self.lock_key(shard, key, hash).await;
+            let mut guard = self.lock_key(&shard, key, hash).await;
             let current = guard.get(key);
             #[cfg(feature = "lifecycle")]
             self.lifecycle.record_read(key, current.is_some());

@@ -251,9 +251,9 @@ fn metadata_hash_failure_after_removal_does_not_reuse_old_fifo_incarnation() {
     map.insert(Key::new(0, &faults), 10);
     map.insert(Key::new(1, &faults), 11);
     faults.hashes.store(0, Ordering::Relaxed);
-    // Route hash, data removal hash, then metadata removal hash. The last
-    // failure leaves the old metadata entry while the actual key is absent.
-    faults.panic_hash_at.store(3, Ordering::Relaxed);
+    // The hit reuses the routing hash. The second hash updates metadata
+    // after removal, leaving a ghost entry if that hash unwinds.
+    faults.panic_hash_at.store(2, Ordering::Relaxed);
     assert!(catch_unwind(AssertUnwindSafe(|| map.remove(&Key::new(0, &faults)))).is_err());
     faults.panic_hash_at.store(0, Ordering::Relaxed);
     assert_eq!(entries(&map), [(1, 11)]);
@@ -528,7 +528,7 @@ mod asynchronous {
         map.insert(Key::new(0, &faults), 10).await;
         map.insert(Key::new(1, &faults), 11).await;
         faults.hashes.store(0, Ordering::Relaxed);
-        faults.panic_hash_at.store(3, Ordering::Relaxed);
+        faults.panic_hash_at.store(2, Ordering::Relaxed);
         let worker_map = map.clone();
         let key = Key::new(0, &faults);
         assert!(
