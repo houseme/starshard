@@ -412,8 +412,8 @@ where
 
     async fn capture_view_data(
         &self,
-        shards: &mut Vec<Arc<HashMap<K, V, S>>>,
-    ) -> (u64, usize, usize) {
+        shards: &mut crate::snapshot::ViewShards<K, V, S>,
+    ) -> (u64, [usize; 2], usize) {
         let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
         // Keep empty slots stable too: a cold-shard insertion must wait until
         // this snapshot has captured both its data and mutation version.
@@ -429,38 +429,29 @@ where
                 .as_ref()
                 .map_or(0, |slots| slots.iter().flatten().count());
         let mut guards = Vec::with_capacity(initialized);
-        // Transactions and promotion acquire active shards before previous
-        // shards. Matching that order prevents cycles with their write locks.
-        for (_index, shard) in initialized_slots(&active) {
-            guards.push(async_guard!(
-                self,
-                LockTarget::Shard(_index),
-                Read,
-                shard.read()
-            ));
+        for (index, shard) in initialized_slots(&active) {
+            let guard = async_guard!(self, LockTarget::Shard(index), Read, shard.read());
+            guards.push((index, guard));
         }
         if let Some(previous) = previous.as_ref() {
-            for (_index, shard) in initialized_slots(previous) {
-                guards.push(async_guard!(
-                    self,
-                    LockTarget::PreviousShard(_index),
-                    Read,
-                    shard.read()
-                ));
+            for (index, shard) in initialized_slots(previous) {
+                let guard =
+                    async_guard!(self, LockTarget::PreviousShard(index), Read, shard.read());
+                guards.push((active.len() + index, guard));
             }
         }
         let epoch = self.write_epoch.load(Ordering::Acquire);
-        let shard_count = active.len();
+        let counts = [active.len(), previous.as_ref().map_or(0, Vec::len)];
         // All initialized shards are pinned. Empty tables contribute no data
         // and a retained Cow table would force a detach on its next insert.
         let len = self.total_len.load(Ordering::Relaxed);
-        shards.reserve_exact(guards.len().min(len));
-        for guard in &guards {
+        shards.reserve(guards.len().min(len));
+        for (slot, guard) in &guards {
             if !guard.is_empty() {
-                shards.push(guard.snapshot());
+                shards.insert(*slot, guard.snapshot());
             }
         }
-        (epoch, shard_count, len)
+        (epoch, counts, len)
     }
 
     /// Capture an immutable view with a coherent mutation version and shard count.
@@ -469,11 +460,11 @@ where
     /// clone each initialized shard. Iteration borrows data without map locks;
     /// retaining a Cow view makes subsequent writes copy its touched shards.
     pub async fn snapshot_view(&self) -> SnapshotView<K, V, S> {
-        let mut shards = Vec::new();
+        let mut shards = crate::snapshot::ViewShards::default();
         let builder = self.snapshot_build_lock.lock().await;
-        let (epoch, shard_count, len) = self.capture_view_data(&mut shards).await;
+        let (epoch, counts, len) = self.capture_view_data(&mut shards).await;
         drop(builder);
-        SnapshotView::new(shards, epoch, shard_count, len)
+        SnapshotView::new(shards, self.hasher.clone(), epoch, counts, len)
     }
 
     /// Freeze all existing shards while allowing concurrent reads. The caller
@@ -565,7 +556,7 @@ where
         // Declare owned data before the gate so Clone panics release the gate
         // before destroying any successfully collected entries.
         let mut output = Vec::new();
-        let mut source_shards = Vec::new();
+        let mut source_shards = crate::snapshot::ViewShards::default();
         let _builder = self.snapshot_build_lock.lock().await;
         // Recheck after locking: another snapshot may already have rebuilt
         // the cache, or a writer may have advanced the epoch while we waited.
@@ -584,7 +575,7 @@ where
             // Source Arcs preserve the cut while user Clone runs without map locks.
             output.extend(
                 source_shards
-                    .iter()
+                    .values()
                     .flat_map(|shard| shard.iter())
                     .map(|(key, value)| (key.clone(), value.clone())),
             );

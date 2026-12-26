@@ -243,7 +243,7 @@ pub use rebalance::{
     RebalanceBatchReport, RebalanceError, RebalanceHandle, RebalanceOptions, RebalanceOutcome,
     RebalanceReport, RebalanceStatus, RebalanceTelemetry,
 };
-pub use snapshot::SnapshotView;
+pub use snapshot::{RetainedStats, SnapshotChange, SnapshotView};
 pub use types::{DEFAULT_SHARDS, MAX_SHARDS, ShardStats, SnapshotMode};
 
 /* ============================== Sync Map =============================== */

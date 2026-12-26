@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Reuse the routing hash on hits. A custom builder cloned for a shard may
+/// have a different seed, so a failed probe is only definitive if hashes agree.
+#[inline]
+pub(crate) fn lookup<'a, K, V, S: BuildHasher, Q: Hash + Eq + ?Sized>(
+    map: &'a HashMap<K, V, S>,
+    key: &Q,
+    hash: u64,
+) -> Option<&'a V>
+where
+    K: std::borrow::Borrow<Q>,
+{
+    let probe = |h| {
+        map.raw_entry()
+            .from_key_hashed_nocheck(h, key)
+            .map(|(_, value)| value)
+    };
+    probe(hash).or_else(|| {
+        let local = map.hasher().hash_one(key);
+        if local == hash { None } else { probe(local) }
+    })
+}
+
 /// Acquires a read lock on `lock`, recovering from poison with a `tracing::error` log.
 ///
 /// This avoids panicking if a writer panicked while holding the lock.  The

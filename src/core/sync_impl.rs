@@ -1026,7 +1026,10 @@ where
         items
     }
 
-    fn capture_view_data(&self, shards: &mut Vec<Arc<HashMap<K, V, S>>>) -> (u64, usize, usize) {
+    fn capture_view_data(
+        &self,
+        shards: &mut crate::snapshot::ViewShards<K, V, S>,
+    ) -> (u64, [usize; 2], usize) {
         let _routing = read_lock!(
             self,
             LockTarget::Routing,
@@ -1050,31 +1053,33 @@ where
                 .as_ref()
                 .map_or(0, |slots| slots.iter().flatten().count());
         let mut guards = Vec::with_capacity(initialized);
-        guards.extend(initialized_slots(&active).map(|(_index, shard)| {
-            read_lock!(self, LockTarget::Shard(_index), shard, "snapshot_shard")
-        }));
+        for (index, shard) in initialized_slots(&active) {
+            let guard = read_lock!(self, LockTarget::Shard(index), shard, "snapshot_shard");
+            guards.push((index, guard));
+        }
         if let Some(previous) = previous.as_ref() {
-            guards.extend(initialized_slots(previous).map(|(_index, shard)| {
-                read_lock!(
+            for (index, shard) in initialized_slots(previous) {
+                let guard = read_lock!(
                     self,
-                    LockTarget::PreviousShard(_index),
+                    LockTarget::PreviousShard(index),
                     shard,
                     "snapshot_previous_shard"
-                )
-            }));
+                );
+                guards.push((active.len() + index, guard));
+            }
         }
         let epoch = self.write_epoch.load(Ordering::Acquire);
-        let shard_count = active.len();
+        let counts = [active.len(), previous.as_ref().map_or(0, Vec::len)];
         // All initialized shards are pinned. Empty tables contribute no data
         // and a retained Cow table would force a detach on its next insert.
         let len = self.total_len.load(Ordering::Relaxed);
-        shards.reserve_exact(guards.len().min(len));
-        for guard in &guards {
+        shards.reserve(guards.len().min(len));
+        for (slot, guard) in &guards {
             if !guard.is_empty() {
-                shards.push(guard.snapshot());
+                shards.insert(*slot, guard.snapshot());
             }
         }
-        (epoch, shard_count, len)
+        (epoch, counts, len)
     }
 
     /// Capture an immutable view with a coherent mutation version and shard count.
@@ -1083,14 +1088,14 @@ where
     /// clone each initialized shard. Iteration borrows data without map locks;
     /// retaining a Cow view makes subsequent writes copy its touched shards.
     pub fn snapshot_view(&self) -> SnapshotView<K, V, S> {
-        let mut shards = Vec::new();
+        let mut shards = crate::snapshot::ViewShards::default();
         let builder = self
             .snapshot_build_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (epoch, shard_count, len) = self.capture_view_data(&mut shards);
+        let (epoch, counts, len) = self.capture_view_data(&mut shards);
         drop(builder);
-        SnapshotView::new(shards, epoch, shard_count, len)
+        SnapshotView::new(shards, self.hasher.clone(), epoch, counts, len)
     }
 
     // Callers serialize builders before entering this method. Holding the
@@ -1200,7 +1205,7 @@ where
             return snapshot;
         }
         let mut items = Vec::new();
-        let mut source_shards = Vec::new();
+        let mut source_shards = crate::snapshot::ViewShards::default();
         // Coalesce expensive cache misses independently of routing. Acquiring
         // this before routing also prevents queued builders from pinning it.
         let builder = self
@@ -1216,7 +1221,7 @@ where
             // Source Arcs preserve the cut while user Clone runs without map locks.
             items.extend(
                 source_shards
-                    .iter()
+                    .values()
                     .flat_map(|shard| shard.iter())
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
