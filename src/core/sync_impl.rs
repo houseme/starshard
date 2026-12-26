@@ -118,7 +118,7 @@ where
         Self {
             snapshot_mode,
             shards: Arc::new(StdRwLock::new(shards)),
-            routing_lock: Arc::new(StdRwLock::new(())),
+            routing_lock: Arc::new(StdRwLock::new(None)),
             snapshot_build_lock: Arc::new(StdMutex::new(())),
             previous_shards: Arc::new(StdRwLock::new(None)),
             hasher,
@@ -320,6 +320,43 @@ where
     /// Number of allocated active shard slots.
     pub fn initialized_shards(&self) -> usize {
         self.initialized_shard_counts().0
+    }
+
+    /// Publish an immutable directory of initialized active shards for point
+    /// reads. The routing guard pins this generation. Values remain live and
+    /// lazy slots fall back to the normal directory until the next publication.
+    /// Returns the number of initialized slots. A resize discards the copy.
+    pub fn publish_read_directory(&self) -> usize {
+        let mut routing = write_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_publish"
+        );
+        let slots = read_lock!(
+            self,
+            LockTarget::Directory,
+            &self.shards,
+            "publish_directory"
+        )
+        .clone();
+        let initialized = slots.iter().flatten().count();
+        let retired = routing.replace(slots);
+        drop(routing);
+        drop(retired);
+        initialized
+    }
+
+    /// Release the optional read directory, returning whether one was present.
+    pub fn release_read_directory(&self) -> bool {
+        let retired = write_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_publish"
+        )
+        .take();
+        retired.is_some()
     }
 
     fn initialized_shard_counts(&self) -> (usize, usize) {
@@ -569,13 +606,23 @@ where
                 let _routing = $guard!(self, LockTarget::Routing, &self.routing_lock, "routing");
                 let hash = self.hasher.hash_one(key);
                 let index = self.shard_index(hash);
-                let slots = $guard!(self, LockTarget::Directory, &self.shards, "shards");
-                let shard = slots[index].clone();
+                let slots;
+                let local;
+                let shard =
+                    if let Some(shard) = _routing.as_ref().and_then(|dir| dir[index].as_ref()) {
+                        Some(shard)
+                    } else {
+                        slots = $guard!(self, LockTarget::Directory, &self.shards, "shards");
+                        local = slots[index].clone();
+                        if local.is_some() {
+                            drop(slots);
+                        }
+                        local.as_ref()
+                    };
                 // Keep either the active guard or the empty slot pinned
                 // through fallback. A concurrent promotion cannot hide a key.
                 let active;
-                if let Some(shard) = &shard {
-                    drop(slots);
+                if let Some(shard) = shard {
                     active = $guard!(self, LockTarget::Shard(index), shard, "read");
                     if let Some(value) = helpers::lookup(&active, key, hash) {
                         return self.tracked_read(key, Some(value), read);

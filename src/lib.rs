@@ -261,7 +261,7 @@ where
 {
     snapshot_mode: SnapshotMode,
     shards: StdShardVecArc<K, V, S>,
-    routing_lock: Arc<StdRwLock<()>>,
+    routing_lock: core::types::StdRouting<K, V, S>,
     snapshot_build_lock: Arc<StdMutex<()>>,
     previous_shards: Arc<StdRwLock<Option<crate::core::StdShardVec<K, V, S>>>>,
     hasher: S,
@@ -304,7 +304,7 @@ where
 {
     snapshot_mode: SnapshotMode,
     shards: AsyncShardVecArc<K, V, S>,
-    routing_lock: Arc<TokioRwLock<()>>,
+    routing_lock: core::types::AsyncRouting<K, V, S>,
     snapshot_build_lock: Arc<TokioMutex<()>>,
     previous_shards: Arc<TokioRwLock<Option<crate::core::AsyncShardVec<K, V, S>>>>,
     hasher: S,

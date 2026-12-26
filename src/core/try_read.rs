@@ -48,12 +48,19 @@ macro_rules! immediate_reads {
                 let _routing = $acquire(&self.routing_lock)?;
                 let hash = self.hasher.hash_one(key);
                 let index = (hash % self.shard_count.load(Ordering::Relaxed) as u64) as usize;
-                let slots = $acquire(&self.shards)?;
-                let local = slots[index].clone();
-                if local.is_some() {
-                    drop(slots);
-                }
-                let shard = local.as_ref();
+                let slots;
+                let local;
+                let shard =
+                    if let Some(shard) = _routing.as_ref().and_then(|dir| dir[index].as_ref()) {
+                        Some(shard)
+                    } else {
+                        slots = $acquire(&self.shards)?;
+                        local = slots[index].clone();
+                        if local.is_some() {
+                            drop(slots);
+                        }
+                        local.as_ref()
+                    };
                 // Pin the active shard or its empty slot until fallback has
                 // completed. Promotion cannot slip between two probes.
                 let active;
@@ -88,6 +95,48 @@ immediate_reads!(AsyncShardedHashMap, try_tokio_read);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_slots_bypass_directory_only_until_the_generation_changes() {
+        let map = ShardedHashMap::new(1);
+        assert_eq!(map.publish_read_directory(), 0);
+        map.insert(1, 10);
+        let busy = map.shards.write().unwrap();
+        assert_eq!(map.try_get(&1), Err(WouldBlock));
+        drop(busy);
+        assert_eq!(map.publish_read_directory(), 1);
+        map.insert(1, 11);
+        let busy = map.shards.write().unwrap();
+        assert_eq!(map.try_get(&1), Ok(Some(11)));
+        drop(busy);
+        map.start_rebalance_online(7).unwrap();
+        assert!(!map.release_read_directory());
+        map.insert(1, 12);
+        assert_eq!(map.get(&1), Some(12));
+        map.publish_read_directory();
+        map.rebalance_to(3, RebalanceOptions::default()).unwrap();
+        assert!(!map.release_read_directory());
+        assert_eq!(map.try_get(&1), Ok(Some(12)));
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn tokio_published_slots_observe_live_values_and_retire_on_resize() {
+        let map = AsyncShardedHashMap::new(3);
+        map.insert(1, 10).await;
+        assert_eq!(map.publish_read_directory().await, 1);
+        let busy = map.shards.write().await;
+        assert_eq!(map.try_get(&1), Ok(Some(10)));
+        drop(busy);
+        map.insert(1, 11).await;
+        assert_eq!(map.get(&1).await, Some(11));
+        map.start_rebalance_online(1).await.unwrap();
+        assert!(!map.release_read_directory().await);
+        map.insert(1, 12).await;
+        map.publish_read_directory().await;
+        assert!(map.release_read_directory().await);
+        assert_eq!(map.try_get(&1), Ok(Some(12)));
+    }
 
     #[test]
     fn busy_is_not_a_miss_and_never_runs_the_projection() {

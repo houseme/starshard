@@ -152,7 +152,7 @@ where
             write_epoch: Arc::new(AtomicU64::new(0)),
             snapshot_cache: Arc::new(StdRwLock::new(None)),
             snapshot_build_lock: Arc::new(TokioMutex::new(())),
-            routing_lock: Arc::new(TokioRwLock::new(())),
+            routing_lock: Arc::new(TokioRwLock::new(None)),
             rebalance_lock: Arc::new(TokioMutex::new(())),
             rebalance_tracker: Arc::new(RebalanceTracker::new()),
             #[cfg(feature = "lifecycle")]
@@ -360,6 +360,27 @@ where
         self.initialized_shard_counts().await.0
     }
 
+    /// Publish an immutable directory of initialized active shards for point
+    /// reads. The routing guard pins this generation. Values remain live and
+    /// lazy slots fall back to the normal directory until the next publication.
+    /// Returns the number of initialized slots. A resize discards the copy.
+    pub async fn publish_read_directory(&self) -> usize {
+        let mut routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
+        let slots = async_guard!(self, LockTarget::Directory, Read, self.shards.read()).clone();
+        let initialized = slots.iter().flatten().count();
+        let retired = routing.replace(slots);
+        drop(routing);
+        drop(retired);
+        initialized
+    }
+
+    /// Release the optional read directory, returning whether one was present.
+    pub async fn release_read_directory(&self) -> bool {
+        let retired =
+            async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write()).take();
+        retired.is_some()
+    }
+
     async fn initialized_shard_counts(&self) -> (usize, usize) {
         let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
         let slots = async_guard!(self, LockTarget::Directory, Read, self.shards.read());
@@ -476,13 +497,24 @@ where
                 let _routing = $guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
                 let hash = self.hasher.hash_one(key);
                 let index = self.shard_index(hash);
-                let slots = $guard!(self, LockTarget::Directory, Read, routed_read(&self.shards));
-                let shard = slots[index].clone();
+                let slots;
+                let local;
+                let shard = if let Some(shard) =
+                    _routing.as_ref().and_then(|dir| dir[index].as_ref())
+                {
+                    Some(shard)
+                } else {
+                    slots = $guard!(self, LockTarget::Directory, Read, routed_read(&self.shards));
+                    local = slots[index].clone();
+                    if local.is_some() {
+                        drop(slots);
+                    }
+                    local.as_ref()
+                };
                 // Keep either the active guard or the empty slot pinned
                 // through fallback. A concurrent promotion cannot hide a key.
                 let active;
-                if let Some(shard) = &shard {
-                    drop(slots);
+                if let Some(shard) = shard {
                     active = $guard!(self, LockTarget::Shard(index), Read, routed_read(shard));
                     if let Some(value) = helpers::lookup(&active, key, hash) {
                         return observe(Some(value));

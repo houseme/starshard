@@ -33,11 +33,12 @@ where
     ) -> Result<(), ShardCountError> {
         let target = strict_shard_count(new_shard_count, MAX_SHARDS)?;
         let _rebalance = self.rebalance_lock.lock().await;
-        let _routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
+        let mut _routing =
+            async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
         if self.rebalance_tracker.is_migrating() || target == self.shard_count() {
             return Ok(());
         }
-        let current = self.begin_online(target).await;
+        let current = self.begin_online(target, &mut _routing).await;
         drop(_routing);
         drop(_rebalance);
         tracing::info!(
@@ -49,7 +50,11 @@ where
     }
 
     // Caller owns routing exclusively and has ruled out an active migration.
-    async fn begin_online(&self, target: usize) -> usize {
+    async fn begin_online(
+        &self,
+        target: usize,
+        published: &mut Option<AsyncShardVec<K, V, S>>,
+    ) -> usize {
         let mut active = async_guard!(self, LockTarget::Directory, Write, self.shards.write());
         let mut previous = async_guard!(
             self,
@@ -58,6 +63,7 @@ where
             self.previous_shards.write()
         );
         let current = active.len();
+        *published = None;
         *previous = Some(std::mem::replace(&mut *active, vec![None; target]));
         self.previous_shard_count.store(current, Ordering::Relaxed);
         self.shard_count.store(target, Ordering::Relaxed);
@@ -260,7 +266,7 @@ where
         // concurrent manual rebalance cannot change the target between them.
         let (telemetry, already_complete, from_shards) = {
             let _rebalance = self.rebalance_lock.lock().await;
-            let _routing =
+            let mut _routing =
                 async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
             if let Some(generation) = expected
                 && (self.rebalance_tracker.telemetry().generation != generation
@@ -282,7 +288,7 @@ where
             }
             let already_complete = !migrating && current == target;
             if !migrating && !already_complete {
-                self.begin_online(target).await;
+                self.begin_online(target, &mut _routing).await;
             }
             let telemetry = self.rebalance_tracker.telemetry();
             if !self.rebalance_tracker.claim_worker(telemetry.generation) {
@@ -376,7 +382,7 @@ where
             loop {
                 let complete = {
                     let _rebalance = self.rebalance_lock.lock().await;
-                    let _routing =
+                    let mut _routing =
                         async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
                     let current = self.shard_count();
                     if self.rebalance_tracker.is_migrating() {
@@ -384,7 +390,7 @@ where
                     } else if current == target {
                         true
                     } else {
-                        self.begin_online(target).await;
+                        self.begin_online(target, &mut _routing).await;
                         false
                     }
                 };
@@ -406,7 +412,8 @@ where
             });
         }
         let _rebalance = self.rebalance_lock.lock().await;
-        let _routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
+        let mut _routing =
+            async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
         let current = self.shard_count();
         if target == current && !self.rebalance_tracker.is_migrating() {
             return Ok(RebalanceReport {
@@ -454,6 +461,7 @@ where
             .collect();
         let retired_active = std::mem::replace(&mut *active, replacements);
         let retired_previous = previous.take();
+        *_routing = None;
         self.previous_shard_count.store(0, Ordering::Relaxed);
         self.shard_count.store(target, Ordering::Relaxed);
         #[cfg(feature = "lifecycle")]

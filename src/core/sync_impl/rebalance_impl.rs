@@ -34,7 +34,7 @@ where
     /// Start online migration without moving entries. Existing migrations are retained.
     pub fn start_rebalance_online(&self, new_shard_count: usize) -> Result<(), ShardCountError> {
         let target = strict_shard_count(new_shard_count, MAX_SHARDS)?;
-        let _routing = write_lock!(
+        let mut _routing = write_lock!(
             self,
             LockTarget::Routing,
             &self.routing_lock,
@@ -43,7 +43,7 @@ where
         if self.rebalance_tracker.is_migrating() || target == self.shard_count() {
             return Ok(());
         }
-        let current = self.begin_online(target);
+        let current = self.begin_online(target, &mut _routing);
         drop(_routing);
         tracing::info!(
             from_shards = current,
@@ -54,7 +54,7 @@ where
     }
 
     // Caller owns routing exclusively and has ruled out an active migration.
-    fn begin_online(&self, target: usize) -> usize {
+    fn begin_online(&self, target: usize, published: &mut Option<StdShardVec<K, V, S>>) -> usize {
         let mut active = write_lock!(self, LockTarget::Directory, &self.shards, "shards");
         let mut previous = write_lock!(
             self,
@@ -63,6 +63,7 @@ where
             "previous_shards"
         );
         let current = active.len();
+        *published = None;
         *previous = Some(std::mem::replace(&mut *active, vec![None; target]));
         self.previous_shard_count.store(current, Ordering::Relaxed);
         self.shard_count.store(target, Ordering::Relaxed);
@@ -277,7 +278,7 @@ where
         // Starting and reserving a generation share routing exclusion. A
         // concurrent manual rebalance cannot change the target between them.
         let (telemetry, already_complete, from_shards) = {
-            let _routing = write_lock!(
+            let mut _routing = write_lock!(
                 self,
                 LockTarget::Routing,
                 &self.routing_lock,
@@ -303,7 +304,7 @@ where
             }
             let already_complete = !migrating && current == target;
             if !migrating && !already_complete {
-                self.begin_online(target);
+                self.begin_online(target, &mut _routing);
             }
             let telemetry = self.rebalance_tracker.telemetry();
             if !self.rebalance_tracker.claim_worker(telemetry.generation) {
@@ -397,7 +398,7 @@ where
             let mut moved = 0;
             loop {
                 let complete = {
-                    let _routing = write_lock!(
+                    let mut _routing = write_lock!(
                         self,
                         LockTarget::Routing,
                         &self.routing_lock,
@@ -409,7 +410,7 @@ where
                     } else if current == target {
                         true
                     } else {
-                        self.begin_online(target);
+                        self.begin_online(target, &mut _routing);
                         false
                     }
                 };
@@ -427,7 +428,7 @@ where
                 elapsed_ms: started.elapsed().as_millis(),
             });
         }
-        let _routing = write_lock!(
+        let mut _routing = write_lock!(
             self,
             LockTarget::Routing,
             &self.routing_lock,
@@ -476,6 +477,7 @@ where
             "rebalance_previous"
         )
         .take();
+        *_routing = None;
         self.previous_shard_count.store(0, Ordering::Relaxed);
         self.shard_count.store(target, Ordering::Relaxed);
         #[cfg(feature = "lifecycle")]

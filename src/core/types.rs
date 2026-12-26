@@ -124,3 +124,8 @@ pub(crate) type AsyncShardVecArc<K, V, S> = Arc<TokioRwLock<AsyncShardVec<K, V, 
 /// Type alias for replica list to reduce type complexity
 #[cfg(all(feature = "async", feature = "advanced"))]
 pub(crate) type ReplicaList<K, V> = Arc<StdRwLock<Vec<Arc<dyn advanced::Replica<K, V>>>>>;
+
+pub(crate) type StdRouting<K, V, S> = Arc<StdRwLock<Option<StdShardVec<K, V, S>>>>;
+
+#[cfg(feature = "async")]
+pub(crate) type AsyncRouting<K, V, S> = Arc<TokioRwLock<Option<AsyncShardVec<K, V, S>>>>;
