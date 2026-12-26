@@ -24,6 +24,23 @@ where
     })
 }
 
+/// Match the ordinary reader's poison recovery without queueing for a lock.
+pub(crate) fn try_std_read<T>(lock: &StdRwLock<T>) -> Result<StdReadGuard<'_, T>, WouldBlock> {
+    match lock.try_read() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(WouldBlock),
+    }
+}
+
+pub(crate) fn try_std_write<T>(lock: &StdRwLock<T>) -> Result<StdWriteGuard<'_, T>, WouldBlock> {
+    match lock.try_write() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(WouldBlock),
+    }
+}
+
 /// Acquires a read lock on `lock`, recovering from poison with a `tracing::error` log.
 ///
 /// This avoids panicking if a writer panicked while holding the lock.  The

@@ -473,3 +473,86 @@ async fn async_remove_entry_returns_the_stored_key_even_after_reinsertion() {
         assert_eq!(map.metrics_snapshot().total_removes, 2);
     }
 }
+
+#[test]
+fn read_hits_reuse_routing_hash_and_custom_builders_can_use_another_seed() {
+    use std::hash::{BuildHasher, DefaultHasher};
+    #[derive(Clone)]
+    struct Count(Arc<AtomicUsize>);
+    impl PartialEq for Count {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    impl Eq for Count {}
+    impl Hash for Count {
+        fn hash<H: Hasher>(&self, h: &mut H) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            h.write_u64(1);
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let key = Count(calls.clone());
+    let map = ShardedHashMap::with_snapshot_mode(7, SnapshotMode::Cow);
+    map.insert(key.clone(), 17);
+    for migrating in [false, true] {
+        if migrating {
+            map.start_rebalance_online(11).unwrap();
+        }
+        let view = map.snapshot_view();
+        calls.store(0, Ordering::Relaxed);
+        assert_eq!(map.get(&key), Some(17));
+        assert_eq!(map.try_get(&key), Ok(Some(17)));
+        assert_eq!(view.get(&key), Some(&17));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    drop(map);
+    let map = ShardedHashMap::new(3);
+    map.insert(key.clone(), 0);
+    calls.store(0, Ordering::Relaxed);
+    assert_eq!(map.update_with(&key, |v| *v += 1), Some(()));
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "rehash under write lock");
+    #[cfg(feature = "lifecycle")]
+    {
+        assert_eq!(map.update_with(&Count(Arc::default()), |_| panic!()), None);
+        let stats = map.metrics_snapshot();
+        assert_eq!((stats.hits, stats.misses, stats.total_inserts), (1, 1, 2));
+        assert_eq!((stats.total_gets, stats.hit_rate), (2, 0.5));
+        map.reset_metrics();
+        let reset = map.metrics_snapshot();
+        assert_eq!(
+            (reset.hits, reset.total_inserts, reset.total_gets),
+            (0, 0, 0)
+        );
+    }
+
+    calls.store(0, Ordering::Relaxed);
+    assert_eq!(map.remove(&key), Some(1));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // The lookup hint can differ from a data shard's hash. A miss must
+    // retry with the shard builder before declaring absence.
+    struct Seed(u64);
+    impl Clone for Seed {
+        fn clone(&self) -> Self {
+            Self(self.0 + 1)
+        }
+    }
+    impl BuildHasher for Seed {
+        type Hasher = DefaultHasher;
+        fn build_hasher(&self) -> Self::Hasher {
+            let mut h = DefaultHasher::new();
+            h.write_u64(self.0);
+            h
+        }
+    }
+    let custom = ShardedHashMap::with_shards_and_hasher(5, Seed(19));
+    custom.insert("cargo".to_owned(), 4);
+    assert_eq!(custom.get_borrowed("cargo"), Some(4));
+    assert_eq!(custom.try_get("cargo"), Ok(Some(4)));
+    assert_eq!(custom.try_get("absent"), Ok(None));
+    assert_eq!(custom.update_with("cargo", |n| *n += 1), Some(()));
+    assert_eq!(custom.get_borrowed("cargo"), Some(5));
+    assert_eq!(custom.try_remove("cargo"), Ok(Some(5)));
+}

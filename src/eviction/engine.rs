@@ -66,6 +66,122 @@ struct Configured<K, V> {
     retired_stripes: AtomicU64,
 }
 
+impl<K: Eq, V> Configured<K, V> {
+    fn upsert(
+        &self,
+        stripe: &mut Stripe<K>,
+        hash: u64,
+        key: Arc<K>,
+        weight: usize,
+        stamp: u64,
+        replaced: bool,
+    ) {
+        let bucket = stripe
+            .buckets
+            .entry(hash)
+            .or_insert_with(|| Vec::with_capacity(1));
+        if let Some(entry) = bucket
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.key, &key) || *entry.key == *key)
+        {
+            let old_weight = entry.weight;
+            entry.weight = weight;
+            entry.incarnation = stamp;
+            entry.accessed.store(stamp, Ordering::Relaxed);
+            if !replaced {
+                // Authoritative insert results distinguish a new incarnation
+                // from replacement even when an interrupted remove left a ghost.
+                entry.inserted = stamp;
+                entry.frequency.store(1, Ordering::Relaxed);
+            } else {
+                entry
+                    .frequency
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_add(1))
+                    })
+                    .ok();
+            }
+            stripe.weight = stripe.weight - old_weight as u128 + weight as u128;
+        } else {
+            bucket.push(Entry {
+                key,
+                incarnation: stamp,
+                inserted: stamp,
+                accessed: AtomicU64::new(stamp),
+                frequency: AtomicU64::new(1),
+                weight,
+            });
+            stripe.weight += weight as u128;
+            self.entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn erase<Q: Eq + ?Sized>(&self, stripe: &mut Stripe<K>, hash: u64, key: &Q) -> Option<Arc<K>>
+    where
+        K: Borrow<Q>,
+    {
+        let removed = stripe.buckets.get_mut(&hash).and_then(|bucket| {
+            let index = bucket
+                .iter()
+                .position(|entry| entry.key.as_ref().borrow() == key)?;
+            Some(bucket.swap_remove(index))
+        });
+        if let Some(entry) = removed {
+            stripe.weight -= entry.weight as u128;
+
+            self.entries.fetch_sub(1, Ordering::Relaxed);
+            if stripe.buckets.get(&hash).is_some_and(Vec::is_empty) {
+                stripe.buckets.remove(&hash);
+            }
+            return Some(entry.key);
+        }
+        None
+    }
+}
+
+pub(crate) struct PolicyWrite<'a, K, V> {
+    state: &'a LifecycleState<K, V>,
+    locked: Option<(u64, std::sync::RwLockWriteGuard<'a, Stripe<K>>)>,
+}
+
+impl<K: Eq + Hash + Clone, V> PolicyWrite<'_, K, V> {
+    pub(crate) fn prepare(&self, key: &K, value: &V) -> Option<(Arc<K>, usize)> {
+        let (hash, stripe) = self.locked.as_ref()?;
+        let weight = self.state.weight(key, value);
+        let stored = stripe
+            .buckets
+            .get(hash)
+            .and_then(|bucket| bucket.iter().find(|entry| *entry.key == *key))
+            .map_or_else(|| Arc::new(key.clone()), |entry| entry.key.clone());
+        Some((stored, weight))
+    }
+
+    pub(crate) fn insert(self, prepared: Option<&(Arc<K>, usize)>, replaced: bool) {
+        self.state.metrics.inserts.fetch_add(1, Ordering::Relaxed);
+        if let (Some((hash, mut stripe)), Some((key, weight)), Some(config)) =
+            (self.locked, prepared, self.state.configured.get())
+        {
+            config.upsert(
+                &mut stripe,
+                hash,
+                key.clone(),
+                *weight,
+                self.state.stamp(),
+                replaced,
+            );
+        }
+    }
+
+    pub(crate) fn remove<Q: Eq + ?Sized>(self, key: &Q) -> Option<Arc<K>>
+    where
+        K: Borrow<Q>,
+    {
+        self.state.metrics.removes.fetch_add(1, Ordering::Relaxed);
+        let (hash, mut stripe) = self.locked?;
+        self.state.configured.get()?.erase(&mut stripe, hash, key)
+    }
+}
+
 #[derive(Default)]
 struct Timing {
     last: Option<Instant>,
@@ -434,7 +550,7 @@ impl<K, V> LifecycleState<K, V> {
         }
     }
 
-    fn drain_retired(&self) -> Vec<Arc<K>> {
+    pub(crate) fn drain_retired(&self) -> Vec<Arc<K>> {
         let Some(configured) = self.configured.get() else {
             return Vec::new();
         };
@@ -558,45 +674,14 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         let mut stripe = configured.stripes[prepared.hash as usize % STRIPES]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let stamp = self.stamp();
-        let bucket = stripe
-            .buckets
-            .entry(prepared.hash)
-            .or_insert_with(|| Vec::with_capacity(1));
-        if let Some(entry) = bucket
-            .iter_mut()
-            .find(|entry| Arc::ptr_eq(&entry.key, &key) || *entry.key == *key)
-        {
-            let old_weight = entry.weight;
-            entry.weight = prepared.weight;
-            entry.incarnation = stamp;
-            entry.accessed.store(stamp, Ordering::Relaxed);
-            if !replaced {
-                // Authoritative insert results distinguish a new incarnation
-                // from replacement even when an interrupted remove left a ghost.
-                entry.inserted = stamp;
-                entry.frequency.store(1, Ordering::Relaxed);
-            } else {
-                entry
-                    .frequency
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        Some(n.saturating_add(1))
-                    })
-                    .ok();
-            }
-            stripe.weight = stripe.weight - old_weight as u128 + prepared.weight as u128;
-        } else {
-            bucket.push(Entry {
-                key,
-                incarnation: stamp,
-                inserted: stamp,
-                accessed: AtomicU64::new(stamp),
-                frequency: AtomicU64::new(1),
-                weight: prepared.weight,
-            });
-            stripe.weight += prepared.weight as u128;
-            configured.entries.fetch_add(1, Ordering::Relaxed);
-        }
+        configured.upsert(
+            &mut stripe,
+            prepared.hash,
+            key,
+            prepared.weight,
+            self.stamp(),
+            replaced,
+        );
     }
 
     pub(crate) fn record_plain_update(&self) {
@@ -607,19 +692,38 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.metrics.gets.fetch_add(1, Ordering::Relaxed);
-        if !hit {
-            self.metrics.misses.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        self.metrics.hits.fetch_add(1, Ordering::Relaxed);
-        let Some(configured) = self.configured.get() else {
-            return;
+        self.record_access(key, hit, false)
+            .expect("a blocking read waits for its policy stripe");
+    }
+
+    pub(crate) fn record_access<Q: Eq + Hash + ?Sized>(
+        &self,
+        key: &Q,
+        hit: bool,
+        immediate: bool,
+    ) -> Result<(), crate::WouldBlock>
+    where
+        K: Borrow<Q>,
+    {
+        let Some(configured) = self.configured.get().filter(|_| hit) else {
+            self.metrics.gets.fetch_add(1, Ordering::Relaxed);
+            let count = if hit {
+                &self.metrics.hits
+            } else {
+                &self.metrics.misses
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         };
         let hash = FxBuildHasher.hash_one(key);
-        let stripe = configured.stripes[hash as usize % STRIPES]
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let lock = &configured.stripes[hash as usize % STRIPES];
+        let stripe = if immediate {
+            crate::core::helpers::try_std_read(lock)?
+        } else {
+            lock.read().unwrap_or_else(|e| e.into_inner())
+        };
+        self.metrics.gets.fetch_add(1, Ordering::Relaxed);
+        self.metrics.hits.fetch_add(1, Ordering::Relaxed);
         if let Some(entry) = stripe.buckets.get(&hash).and_then(|bucket| {
             bucket
                 .iter()
@@ -635,6 +739,7 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
                 })
                 .ok();
         }
+        Ok(())
     }
 
     pub(crate) fn record_remove<Q: Eq + Hash + ?Sized>(&self, key: &Q)
@@ -649,23 +754,32 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         let mut stripe = configured.stripes[hash as usize % STRIPES]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let removed = stripe.buckets.get_mut(&hash).and_then(|bucket| {
-            let index = bucket
-                .iter()
-                .position(|entry| entry.key.as_ref().borrow() == key)?;
-            Some(bucket.swap_remove(index))
-        });
-        if let Some(entry) = removed {
-            stripe.weight -= entry.weight as u128;
-            stripe.retired.push(entry.key);
-            configured.entries.fetch_sub(1, Ordering::Relaxed);
+        if let Some(key) = configured.erase(&mut stripe, hash, key) {
+            stripe.retired.push(key);
             configured
                 .retired_stripes
                 .fetch_or(1_u64 << (hash as usize % STRIPES), Ordering::Release);
         }
-        if stripe.buckets.get(&hash).is_some_and(Vec::is_empty) {
-            stripe.buckets.remove(&hash);
-        }
+    }
+
+    // Reserve the policy stripe before changing data. Immediate operations
+    // cannot queue for metadata or run a global sweep after committing.
+    pub(crate) fn try_write<Q: Hash + ?Sized>(
+        &self,
+        key: &Q,
+    ) -> Result<PolicyWrite<'_, K, V>, crate::WouldBlock> {
+        let locked = if let Some(config) = self.configured.get() {
+            let hash = FxBuildHasher.hash_one(key);
+            let guard =
+                crate::core::helpers::try_std_write(&config.stripes[hash as usize % STRIPES])?;
+            Some((hash, guard))
+        } else {
+            None
+        };
+        Ok(PolicyWrite {
+            state: self,
+            locked,
+        })
     }
 
     /// Routing stays exclusive until removal. Estimate a prefix in entries,
@@ -1141,6 +1255,57 @@ mod tests {
             .into_iter()
             .map(|candidate| candidate.key.as_ref().clone())
             .collect()
+    }
+
+    #[test]
+    fn immediate_writes_leave_data_and_lazy_slots_intact_when_policy_is_busy() {
+        let map = crate::ShardedHashMap::try_with_manual_eviction(
+            1,
+            FxBuildHasher,
+            crate::SnapshotMode::Cow,
+            EvictionOptions::new(EvictionConfig {
+                background_enabled: false,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        map.insert("key".to_owned(), 1);
+        map.start_rebalance_online(3).unwrap();
+        let before = map.snapshot_view();
+        let stripe = FxBuildHasher.hash_one("key") as usize % STRIPES;
+        let busy = map.lifecycle.configured.get().unwrap().stripes[stripe]
+            .write()
+            .unwrap();
+        assert_eq!(
+            map.try_insert("key".to_owned(), 2),
+            Err(("key".to_owned(), 2))
+        );
+        assert_eq!(map.try_remove("key"), Err(crate::WouldBlock));
+        drop(busy);
+        assert_eq!(map.initialized_shards(), 0);
+        assert_eq!(map.snapshot_view().version(), before.version());
+        assert_eq!(map.try_get("key"), Ok(Some(1)));
+        assert_eq!(map.metrics_snapshot().total_inserts, 1);
+        assert_eq!(map.metrics_snapshot().total_removes, 0);
+    }
+
+    #[test]
+    fn a_busy_policy_stripe_does_not_turn_an_immediate_read_into_a_hit() {
+        let state = state(CapacityPolicy::Lru);
+        insert(&state, "key", 1);
+        let slot = FxBuildHasher.hash_one("key") as usize % STRIPES;
+        let held = state.configured.get().unwrap().stripes[slot]
+            .write()
+            .unwrap();
+        assert_eq!(
+            state.record_access("key", true, true),
+            Err(crate::WouldBlock)
+        );
+        assert_eq!(state.metrics_snapshot().total_gets, 0);
+        assert!(matches!(state.try_write("key"), Err(crate::WouldBlock)));
+        drop(held);
+        state.record_access("key", true, true).unwrap();
+        assert_eq!(state.metrics_snapshot().hits, 1);
     }
 
     #[test]

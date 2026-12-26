@@ -7,6 +7,19 @@
 
 use std::fmt;
 
+/// An immediate attempt could not acquire a lock or a Tokio wait timed out.
+/// No logical mutation, read callback, hit or miss was committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WouldBlock;
+
+impl fmt::Display for WouldBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("map access would block")
+    }
+}
+
+impl std::error::Error for WouldBlock {}
+
 /// Error returned by strict shard-count constructors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardCountError {

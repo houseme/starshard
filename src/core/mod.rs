@@ -14,6 +14,8 @@ use super::*;
 pub(crate) mod helpers;
 pub(crate) mod mutation;
 pub(crate) mod sync_impl;
+mod try_read;
+mod try_write;
 pub(crate) mod types;
 
 // A sparse directory's physical slot must survive filtering for lock profiles.

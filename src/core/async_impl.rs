@@ -760,7 +760,8 @@ where
         let mut previous = None;
         {
             let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
-            self.insert_inner(key, value, &mut previous).await;
+            self.insert_inner(&mut Some((key, value)), &mut previous)
+                .await;
         }
         #[cfg(feature = "lifecycle")]
         {
@@ -770,10 +771,78 @@ where
         previous
     }
 
-    async fn insert_inner(&self, key: K, value: V, previous: &mut Option<V>) {
-        let hash = self.hasher.hash_one(&key);
+    /// Wait up to the given duration for Tokio locks, returning the original
+    /// pair on timeout. Requires a Tokio time driver. Synchronous user code
+    /// and policy bookkeeping cannot be preempted. Capacity maintenance is
+    /// deferred as for try_insert. Dropping the future drops its inputs.
+    pub async fn insert_timeout(
+        &self,
+        key: K,
+        value: V,
+        timeout: std::time::Duration,
+    ) -> Result<Option<V>, (K, V)> {
+        let mut input = Some((key, value));
+        let mut previous = None;
+        let result = tokio::time::timeout(timeout, async {
+            let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
+            self.insert_inner(&mut input, &mut previous).await;
+        })
+        .await;
+        match result {
+            Ok(()) => Ok(previous),
+            Err(_) => Err(input.unwrap()),
+        }
+    }
+
+    /// Read by borrowed key with a Tokio lock wait budget. Requires a time
+    /// driver. Synchronous policy hooks and user code are not preemptible.
+    pub async fn get_timeout<Q>(
+        &self,
+        key: &Q,
+        timeout: std::time::Duration,
+    ) -> Result<Option<V>, WouldBlock>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        tokio::time::timeout(timeout, self.get_borrowed(key))
+            .await
+            .map_err(|_| WouldBlock)
+    }
+
+    /// Remove by borrowed key with a Tokio lock wait budget. A timeout
+    /// never removes the key. Same timer and maintenance rules as insert_timeout.
+    pub async fn remove_timeout<Q>(
+        &self,
+        key: &Q,
+        timeout: std::time::Duration,
+    ) -> Result<Option<V>, WouldBlock>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let mut removed = None;
+        tokio::time::timeout(timeout, async {
+            let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
+            self.with_existing_shard(key, |guard, hash| {
+                self.detach_pair(guard, key, hash, &mut removed)
+            })
+            .await;
+        })
+        .await
+        .map_err(|_| WouldBlock)?;
+        #[cfg(feature = "lifecycle")]
+        drop(self.lifecycle.drain_retired());
+        Ok(removed.map(|(_, value)| value))
+    }
+
+    async fn insert_inner(&self, input: &mut Option<(K, V)>, previous: &mut Option<V>) {
+        let key = &input.as_ref().unwrap().0;
+        let hash = self.hasher.hash_one(key);
         let shard = self.get_or_init_shard(self.shard_index(hash)).await;
-        let mut guard = self.lock_key(&shard, &key, hash).await;
+        let mut guard = self.lock_key(&shard, key, hash).await;
+        // No suspension after taking ownership, including on timed calls.
+        let (key, value) = input.take().unwrap();
         #[cfg(feature = "lifecycle")]
         let ticket = self.lifecycle.mutation();
         #[cfg(feature = "lifecycle")]
@@ -1126,7 +1195,8 @@ where
             let mut count = 0;
             if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
                 for (key, value) in entries {
-                    self.insert_inner(key, value, &mut previous).await;
+                    self.insert_inner(&mut Some((key, value)), &mut previous)
+                        .await;
                     let old = previous.take();
                     count += usize::from(old.is_none());
                     #[cfg(feature = "lifecycle")]

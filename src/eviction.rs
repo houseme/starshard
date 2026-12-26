@@ -50,7 +50,7 @@ impl std::fmt::Debug for EvictionPolicy {
 
 /// Configuration for capacity eviction behavior.
 ///
-/// Successful mutations enforce limits after committing. Concurrent, cancelled,
+/// Ordinary mutations enforce limits after committing. Immediate, timed, cancelled,
 /// or panicking operations can leave pending maintenance for a later mutation,
 /// an explicit `enforce_eviction_limits` call, or a periodic worker.
 #[derive(Debug, Clone)]

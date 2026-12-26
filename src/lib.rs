@@ -236,7 +236,7 @@ mod rebalance;
 mod snapshot;
 mod types;
 
-pub use error::ShardCountError;
+pub use error::{ShardCountError, WouldBlock};
 #[cfg(feature = "async")]
 pub use rebalance::AsyncRebalanceHandle;
 pub(crate) use rebalance::RebalanceTracker;
