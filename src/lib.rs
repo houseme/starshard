@@ -196,6 +196,9 @@ pub mod autoscale;
 #[cfg(feature = "lifecycle")]
 pub mod ttl;
 
+/// Coalesced, bounded same-key loading for synchronous and Tokio callers.
+pub mod loading;
+
 /// Versioned checkpoints and ordered local recovery.
 #[cfg(feature = "persistence")]
 pub mod persistence;
