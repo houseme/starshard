@@ -98,6 +98,94 @@ where
         )
         .await
     }
+
+    /// Assist one source slot under shared routing. Each move locks its
+    /// destination before rechecking the source. Foreground changes win.
+    /// Once a slot is empty a subsequent call retires empty slots under
+    /// exclusive routing. Repeat until complete, or resume with ordinary
+    /// advancement. The time budget includes waiting on individual shards.
+    pub async fn advance_rebalance_shared(
+        &self,
+        options: &RebalanceOptions,
+    ) -> RebalanceBatchReport {
+        let mut batch = MigrationBatch::new();
+        let routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
+        let progress = self.rebalance_tracker.telemetry();
+        if self.previous_shard_count.load(Ordering::Relaxed) == 0 {
+            return RebalanceBatchReport {
+                complete: true,
+                ..Default::default()
+            };
+        }
+        if progress.paused {
+            return RebalanceBatchReport::default();
+        }
+        let index = progress.completed_shards;
+        let source = async_guard!(
+            self,
+            LockTarget::PreviousDirectory,
+            Read,
+            self.previous_shards.read()
+        )
+        .as_ref()
+        .and_then(|slots| slots[index].clone());
+        let limit = options.batch_size.max(1);
+        if let Some(source) = source {
+            let data = async_guard!(self, LockTarget::PreviousShard(index), Read, source.read());
+            if !data.is_empty() {
+                let mut report = RebalanceBatchReport::default();
+                let timer = BatchTimer::new(
+                    &self.rebalance_tracker,
+                    progress.generation,
+                    options.max_pause_ns,
+                    &mut report,
+                );
+                let _ = batch.prepare(&data, limit, &timer, None);
+                drop(data);
+                let reserve = progress.initial_entries.div_ceil(progress.to_shards).max(1);
+                while let Some(key) = batch.pending.last() {
+                    let hash = self.hasher.hash_one(key);
+                    let destination = self.shard_index(hash);
+                    let target = self.get_or_init_shard(destination).await;
+                    let mut active =
+                        async_guard!(self, LockTarget::Shard(destination), Write, target.write());
+                    let mut old = async_guard!(
+                        self,
+                        LockTarget::PreviousShard(index),
+                        Write,
+                        source.write()
+                    );
+                    // Another helper, a deletion or a foreground promotion
+                    // may have won since preparation. Never replay stale data.
+                    if helpers::lookup(&old, key, hash).is_some() {
+                        batch.move_one(&mut active, &mut old, reserve);
+                        timer.report.moved_entries += 1;
+                    } else {
+                        batch.discard_one();
+                    }
+                    if timer.expired() {
+                        timer.report.budget_exhausted = true;
+                        break;
+                    }
+                }
+                timer.report.budget_exhausted |= timer.report.moved_entries >= limit;
+                drop(timer);
+                return report;
+            }
+        }
+        drop(routing);
+        // Revalidate generation after the lock upgrade. A racing batch may
+        // have advanced the cursor to a nonempty slot. Never move it here.
+        self.advance_rebalance_inner(
+            limit,
+            0,
+            options.max_pause_ns,
+            Some(progress.generation),
+            None,
+        )
+        .await
+    }
+
     async fn advance_rebalance_inner(
         &self,
         max_shards: usize,
@@ -151,7 +239,15 @@ where
             .capacity_hint
             .load(Ordering::Relaxed)
             .div_ceil(telemetry.to_shards);
-        while timer.report.completed_shards < max_shards && timer.report.moved_entries < max_entries
+        // Exclusive routing pins both directories. A uniquely owned shard
+        // needs no per-key lock. Preserve profiled acquisitions and the
+        // ordinary lock order when other handles still reference a shard.
+        #[cfg(feature = "advanced")]
+        let direct = !self.profiling.enabled();
+        #[cfg(not(feature = "advanced"))]
+        let direct = true;
+        while timer.report.completed_shards < max_shards
+            && (max_entries == 0 || timer.report.moved_entries < max_entries)
         {
             if control.is_some_and(WorkerControl::cancelled) {
                 break;
@@ -163,6 +259,9 @@ where
             {
                 let source =
                     async_guard!(self, LockTarget::PreviousShard(index), Read, source.read());
+                if max_entries == 0 && !source.is_empty() {
+                    break;
+                }
                 if !batch.prepare(
                     &source,
                     max_entries - timer.report.moved_entries,
@@ -172,7 +271,7 @@ where
                     break;
                 }
             }
-            let empty = if let (Some(source), Some(key)) = (slot.as_ref(), batch.pending.last()) {
+            let empty = if let (Some(source), Some(key)) = (slot.as_mut(), batch.pending.last()) {
                 let destination = self.shard_index(self.hasher.hash_one(key));
                 let target = active[destination].get_or_insert_with(|| {
                     Arc::new(TokioRwLock::new(ShardData::empty(
@@ -181,17 +280,28 @@ where
                         hint.max(reserve),
                     )))
                 });
-                let mut target =
-                    async_guard!(self, LockTarget::Shard(destination), Write, target.write());
-                let mut source = async_guard!(
-                    self,
-                    LockTarget::PreviousShard(index),
-                    Write,
-                    source.write()
-                );
-                batch.move_one(&mut target, &mut source, reserve);
+                let empty = if direct
+                    && let (Some(target), Some(source)) = (
+                        Arc::get_mut(target).map(TokioRwLock::get_mut),
+                        Arc::get_mut(source).map(TokioRwLock::get_mut),
+                    ) {
+                    tokio::task::coop::consume_budget().await;
+                    batch.move_one(target, source, reserve);
+                    source.is_empty()
+                } else {
+                    let mut target =
+                        async_guard!(self, LockTarget::Shard(destination), Write, target.write());
+                    let mut source = async_guard!(
+                        self,
+                        LockTarget::PreviousShard(index),
+                        Write,
+                        source.write()
+                    );
+                    batch.move_one(&mut target, &mut source, reserve);
+                    source.is_empty()
+                };
                 timer.report.moved_entries += 1;
-                source.is_empty()
+                empty
             } else {
                 true
             };
@@ -215,7 +325,7 @@ where
         drop(previous);
         drop(active);
         timer.report.budget_exhausted |=
-            !timer.report.complete && timer.report.moved_entries >= max_entries;
+            !timer.report.complete && max_entries != 0 && timer.report.moved_entries >= max_entries;
         drop(timer);
         drop(_routing);
         drop(_rebalance);

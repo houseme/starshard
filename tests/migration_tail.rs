@@ -174,3 +174,117 @@ fn worker_cancellation_during_key_preparation_stops_before_commit() {
         assert_eq!(map.get(&Key(n, gate.clone())), Some(n));
     }
 }
+
+#[test]
+fn shared_batches_allow_foreground_progress_and_pause_between_moves() {
+    use std::sync::{Barrier, atomic::AtomicBool};
+    let gated = Arc::new(AtomicBool::new(false));
+    let rendezvous = Arc::new(Barrier::new(2));
+    let pause = gated.clone();
+    let control = rendezvous.clone();
+    let hook = Arc::new(move || {
+        if pause.swap(false, Ordering::SeqCst) {
+            control.wait();
+            control.wait();
+        }
+    });
+    let key = |k| Key(k, hook.clone());
+    let map = ShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+    map.insert(key(1), 1);
+    let before = map.snapshot_view();
+    map.start_rebalance_online(8).unwrap();
+    let options = RebalanceOptions::default();
+    gated.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let batch = scope.spawn(|| map.advance_rebalance_shared(&options));
+        rendezvous.wait();
+        let read = map.try_get(&key(1));
+        rendezvous.wait();
+        assert_eq!(read, Ok(Some(1)));
+        assert_eq!(batch.join().unwrap().moved_entries, 1);
+    });
+    assert_eq!(map.insert(key(1), 2), Some(1));
+    assert!(map.pause_rebalance());
+    assert!(!map.advance_rebalance_shared(&options).complete);
+    assert!(map.resume_rebalance());
+    assert!(map.advance_rebalance_shared(&options).complete);
+    assert_eq!(map.get(&key(1)), Some(2));
+    assert_eq!(before.get(&key(1)), Some(&1));
+    assert_eq!(map.rebalance_telemetry().moved_entries, 1);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn cancelling_a_shared_batch_keeps_progress_and_can_resume_exclusively() {
+    use std::future::Future;
+    let map = starshard::AsyncShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+    map.batch_insert((0..1024).map(|k| (k, k))).await;
+    let before = map.snapshot_view().await;
+    map.start_rebalance_online(4).await.unwrap();
+    let options = RebalanceOptions::default();
+    tokio::task::yield_now().await;
+    {
+        let mut future = std::pin::pin!(map.advance_rebalance_shared(&options));
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+    let moved = map.rebalance_telemetry().moved_entries;
+    assert!((1..1024).contains(&moved));
+    assert_eq!(map.snapshot_view().await.diff(&before).count(), 0);
+    assert_eq!(map.advance_rebalance(1).await, 1);
+    assert_eq!(map.rebalance_telemetry().moved_entries, 1024);
+    assert_eq!(map.snapshot_view().await.diff(&before).count(), 0);
+}
+
+#[test]
+fn prepared_keys_cannot_resurrect_deletes_or_overwrite_newer_foreground_values() {
+    use std::sync::{Barrier, atomic::AtomicBool};
+    #[derive(Clone)]
+    struct PausedHash(u64, Arc<AtomicBool>, Arc<Barrier>);
+    impl PartialEq for PausedHash {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+    impl Eq for PausedHash {}
+    impl Hash for PausedHash {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            if self.1.swap(false, Ordering::SeqCst) {
+                self.2.wait();
+                self.2.wait();
+            }
+            self.0.hash(state);
+        }
+    }
+    let armed = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Barrier::new(2));
+    let key = |k| PausedHash(k, armed.clone(), gate.clone());
+    let map = ShardedHashMap::new(1);
+    map.insert(key(1), 1);
+    map.insert(key(2), 2);
+    map.start_rebalance_online(3).unwrap();
+    armed.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| map.advance_rebalance_shared(&RebalanceOptions::default()));
+        gate.wait();
+        let removed = map.try_remove(&key(1));
+        let replaced = map
+            .try_insert(key(2), 20)
+            .map_err(|_| starshard::WouldBlock);
+        gate.wait();
+        assert_eq!(removed, Ok(Some(1)));
+        assert_eq!(replaced, Ok(Some(2)));
+        assert_eq!(worker.join().unwrap().moved_entries, 0);
+    });
+    assert!(
+        map.advance_rebalance_shared(&RebalanceOptions::default())
+            .complete
+    );
+    assert_eq!(map.get(&key(1)), None);
+    assert_eq!(map.get(&key(2)), Some(20));
+    assert_eq!(map.len(), 1);
+}

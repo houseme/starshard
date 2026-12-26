@@ -60,7 +60,7 @@ pub struct RebalanceBatchReport {
     pub moved_entries: usize,
     /// Source slots fully drained in this batch.
     pub completed_shards: usize,
-    /// Time holding routing exclusively, including shard-lock preparation.
+    /// Batch duration under the routing guard (shared for assisted moves).
     pub elapsed_ns: u64,
     /// Entry or time budget stopped a still-incomplete migration.
     pub budget_exhausted: bool,
@@ -89,9 +89,9 @@ pub struct RebalanceTelemetry {
     pub total_shards: usize,
     /// Published batches, including partially committed batches that unwind.
     pub batches: usize,
-    /// Most recent routing-exclusive interval.
+    /// Most recent routing guard interval, including shared batches.
     pub last_pause_ns: u64,
-    /// Maximum routing-exclusive interval.
+    /// Maximum routing guard interval, including shared batches.
     pub max_pause_ns: u64,
     /// Batches that exceeded their requested time budget.
     pub budget_overruns: usize,
@@ -599,6 +599,11 @@ where
         }
         self.retired_keys.reserve(self.pending.len());
         true
+    }
+
+    pub(crate) fn discard_one(&mut self) {
+        self.retired_keys
+            .push(self.pending.pop().expect("prepared key"));
     }
 
     pub(crate) fn move_one(
