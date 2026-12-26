@@ -73,7 +73,11 @@ fn process_exit_skips_drop_and_preserves_the_acknowledged_prefix() -> io::Result
         let mut store = Store::open(dir)?;
         store.insert(3, "three".into())?;
         store.checkpoint()?;
-        store.insert(4, "four".into())?;
+        use starshard::persistence::Change::Insert;
+        assert_eq!(
+            store.commit_batch([Insert(4, "four".into()), Insert(5, "five".into())])?,
+            3
+        );
         std::process::exit(0);
     }
     let dir = Directory::new();
@@ -86,10 +90,11 @@ fn process_exit_skips_drop_and_preserves_the_acknowledged_prefix() -> io::Result
         .env(CHILD, &dir.0)
         .status()?;
     assert!(status.success());
-    let store = Store::open(&dir.0)?;
-    assert_eq!(store.sequence()?, 2);
+    let store = Store::open_at_least(&dir.0, 3)?;
+    assert_eq!(store.sequence()?, 3);
     assert_eq!(store.get(&3)?, Some("three".into()));
     assert_eq!(store.get(&4)?, Some("four".into()));
+    assert_eq!(store.get(&5)?, Some("five".into()));
     Ok(())
 }
 
@@ -280,6 +285,38 @@ fn frozen_format_one_reopens_and_unknown_format_is_rejected() -> io::Result<()> 
 }
 
 #[test]
+fn reordered_checkpoint_fields_round_trip_but_repeated_keys_or_fields_fail() -> io::Result<()> {
+    let dir = Directory::new();
+    let reordered = concat!(
+        r#"{"entries":[[1,"one"]],"shard_count":4,"sequence":7,"format":1}"#,
+        "\t94fa434fa0d10dac\n"
+    );
+    fs::write(dir.log(), reordered)?;
+    let mut store = Store::open_at_least(&dir.0, 7)?;
+    assert_eq!(store.get(&1)?.as_deref(), Some("one"));
+    store.checkpoint()?;
+    drop(store);
+    assert_eq!(Store::open(&dir.0)?.get(&1)?.as_deref(), Some("one"));
+    for malformed in [
+        concat!(
+            r#"{"format":1,"sequence":7,"shard_count":4,"entries":[[1,"one"],[1,"two"]]}"#,
+            "\t022d667c18245071\n"
+        ),
+        concat!(
+            r#"{"format":1,"sequence":7,"shard_count":4,"entries":[],"entries":[]}"#,
+            "\t7c1340606a35cc9f\n"
+        ),
+    ] {
+        fs::write(dir.log(), malformed)?;
+        let error = Store::repair_incomplete_tail(&dir.0).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("checksum"));
+        assert_eq!(fs::read_to_string(dir.log())?, malformed);
+    }
+    Ok(())
+}
+
+#[test]
 fn unreadable_checkpoint_never_replaces_the_valid_log() -> io::Result<()> {
     static INVALID: AtomicBool = AtomicBool::new(false);
     #[derive(Clone, serde::Deserialize)]
@@ -294,6 +331,10 @@ fn unreadable_checkpoint_never_replaces_the_valid_log() -> io::Result<()> {
         }
     }
     let dir = Directory::new();
+    INVALID.store(true, Ordering::Relaxed);
+    let legacy = br#"{"shard_count":4,"entries":[[0,5]]}"#;
+    assert!(DurableMap::<u64, Number>::import_json(&dir.0, &legacy[..]).is_err());
+    assert!(!dir.log().exists(), "failed import must allow retry");
     let mut store = DurableMap::<u64, Number>::create(&dir.0, 4)?;
     store.insert(0, Number(5))?;
     let before = fs::read(dir.log())?;
@@ -338,6 +379,23 @@ fn publication_panic_requires_reopening_and_replays_synced_mutation() -> io::Res
     let store = Map::open(&dir.0)?;
     assert_eq!(store.sequence()?, 1);
     assert_eq!(store.get(&Key(1))?, Some(42));
+
+    // Once publication begins, even the unvisited suffix has been synced.
+    let mut store = store;
+    ARMED.store(true, Ordering::Relaxed);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use starshard::persistence::Change::Insert;
+            store.commit_batch([Insert(Key(2), 20), Insert(Key(3), 30)])
+        }))
+        .is_err()
+    );
+    assert!(store.log_bytes().is_err());
+    assert!(store.commit_batch([]).is_err());
+    drop(store);
+    let store = Map::open_at_least(&dir.0, 3)?;
+    assert_eq!(store.get(&Key(2))?, Some(20));
+    assert_eq!(store.get(&Key(3))?, Some(30));
     Ok(())
 }
 
@@ -479,4 +537,136 @@ async fn dropped_replication_request_cannot_overtake_a_disk_write() {
     let (seq, cut) = disk.snapshot().await.unwrap();
     assert_eq!(seq, 2);
     assert!(cut.is_empty());
+}
+
+#[test]
+fn group_commit_uses_ordered_format_one_frames_and_keeps_views() -> io::Result<()> {
+    use starshard::persistence::Change::*;
+    let dir = Directory::new();
+    let mut store = Store::create(&dir.0, 3)?;
+    let header = fs::metadata(dir.log())?.len();
+    assert_eq!(store.commit_batch([])?, 0);
+    assert_eq!(store.log_bytes()?, 0);
+    store.insert(1, "old".into())?;
+    let (_, old) = store.snapshot()?;
+    let sequence = store.commit_batch([
+        Insert(1, "new".into()),
+        Remove(1),
+        Remove(1),
+        Insert(2, "discard".into()),
+        Clear,
+        Insert(3, "end".into()),
+    ])?;
+    assert_eq!(sequence, 7);
+    assert_eq!(store.get(&3)?.as_deref(), Some("end"));
+    assert_eq!(old.iter().next().unwrap().1, "old");
+    let log_bytes = store.log_bytes()?;
+    assert_eq!(fs::metadata(dir.log())?.len(), header + log_bytes);
+    let log = fs::read_to_string(dir.log())?;
+    assert_eq!(log.lines().count(), 8);
+    drop(store);
+    let store = Store::open_at_least(&dir.0, sequence)?;
+    assert_eq!(store.log_bytes()?, log_bytes);
+    assert_eq!(store.snapshot()?.1.len(), 1);
+    assert_eq!(store.get(&3)?.as_deref(), Some("end"));
+    drop(store);
+
+    // Losing the final record simulates an interrupted, unacknowledged group.
+    let mut prefix = log.lines().take(7).collect::<Vec<_>>().join("\n");
+    prefix.push_str("\n{");
+    fs::write(dir.log(), &prefix)?;
+    assert!(Store::repair_incomplete_tail_at_least(&dir.0, 7).is_err());
+    assert_eq!(fs::read_to_string(dir.log())?, prefix);
+    let store = Store::repair_incomplete_tail_at_least(&dir.0, 6)?;
+    assert_eq!(store.sequence()?, 6);
+    assert!(store.snapshot()?.1.is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalid_group_is_rejected_before_any_append_or_compaction() -> io::Result<()> {
+    use starshard::persistence::Change::Insert;
+    let dir = Directory::new();
+    let mut store = DurableMap::<u64, f64>::create(&dir.0, 1)?;
+    store.insert(1, 1.)?;
+    store.set_log_limit(Some(store.log_bytes()? * 3))?;
+    let original = fs::read(dir.log())?;
+    assert!(
+        store
+            .commit_batch([Insert(2, 2.), Insert(3, f64::NAN)])
+            .is_err()
+    );
+    assert_eq!(store.sequence()?, 1);
+    assert_eq!(store.get(&2)?, None);
+    assert_eq!(fs::read(dir.log())?, original);
+    assert_eq!(store.commit_batch([Insert(2, 2.)])?, 2);
+    Ok(())
+}
+
+#[test]
+fn automatic_compaction_runs_before_append_and_never_splits_a_group() -> io::Result<()> {
+    use starshard::persistence::Change::Insert;
+    let dir = Directory::new();
+    let mut store = Store::create(&dir.0, 2)?;
+    store.insert(1, "a".into())?;
+    let limit = store.log_bytes()?;
+    store.set_log_limit(Some(limit))?;
+    let before = fs::read(dir.log())?;
+    let error = store
+        .commit_batch([Insert(2, "b".into()), Insert(3, "c".into())])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(fs::read(dir.log())?, before);
+    let staging = dir.0.join("starshard.new");
+    fs::create_dir(&staging)?;
+    assert!(store.insert(2, "b".into()).is_err());
+    assert_eq!(store.sequence()?, 1);
+    assert_eq!(store.get(&2)?, None);
+    assert_eq!(fs::read(dir.log())?, before);
+    fs::remove_dir(staging)?;
+    store.insert(2, "b".into())?;
+    assert_eq!(store.sequence()?, 2);
+    assert_eq!(store.log_bytes()?, limit);
+    assert_eq!(fs::read_to_string(dir.log())?.lines().count(), 2);
+    drop(store);
+    let mut store = Store::open(&dir.0)?;
+    assert_eq!(store.log_bytes()?, limit);
+    store.set_log_limit(Some(0))?;
+    assert_eq!(store.log_bytes()?, 0);
+    assert!(store.clear().is_err());
+    store.set_log_limit(None)?;
+    store.insert(3, "c".into())?;
+    drop(store);
+    let store = Store::open_at_least(&dir.0, 3)?;
+    assert_eq!(store.snapshot()?.1.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_spans_many_buffers_and_replay_starts_at_first_mutation() -> io::Result<()> {
+    use starshard::persistence::Change::{Insert, Remove};
+    let dir = Directory::new();
+    let mut store = Store::create(&dir.0, 11)?;
+    let payload = "a\t\n嵌套\\\"".repeat(3000);
+    store.commit_batch((0..32).map(|key| Insert(key, payload.clone())))?;
+    store.checkpoint()?;
+    assert_eq!(store.log_bytes()?, 0);
+    let bytes = fs::read(dir.log())?;
+    assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert_eq!(
+        store.commit_batch([Remove(1), Insert(2, "replacement".into())])?,
+        34
+    );
+    drop(store);
+    let store = Store::open_at_least(&dir.0, 34)?;
+    assert_eq!(store.snapshot()?.1.len(), 31);
+    assert_eq!(store.get(&0)?.unwrap(), payload);
+    assert!(store.get(&1)?.is_none());
+    assert_eq!(store.get(&2)?.as_deref(), Some("replacement"));
+    drop(store);
+    let mut damaged = bytes;
+    damaged[17000] ^= 1;
+    fs::write(dir.log(), damaged)?;
+    assert!(matches!(Store::open(&dir.0), Err(e) if e.kind()==ErrorKind::InvalidData));
+    Ok(())
 }

@@ -24,74 +24,169 @@
 //! zero or transfer a checkpoint at a known sequence. Resume with the next
 //! sequence, and reconcile ambiguous acknowledgments before sending more.
 //! This local log does not coordinate primary writes or provide consensus.
+//!
+//! [`DurableMap::commit_batch`] groups ordered writes behind one log sync.
+//! It preserves the format-1 record boundaries. A crash can leave a replayable
+//! prefix of an unacknowledged group. It does not provide atomic transactions.
 
 use crate::{MAX_SHARDS, ShardedHashMap, SnapshotMode, SnapshotView};
-use ::serde::{Deserialize, Serialize, de::DeserializeOwned};
+use ::serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
+};
 use std::fs::{self, File};
 use std::hash::Hash;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
 const DATA: &str = "starshard.log";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Checkpoint<E> {
-    format: u32,
-    sequence: u64,
-    shard_count: usize,
-    entries: E,
-}
-
-#[derive(Serialize, Deserialize)]
-enum Change<K, V> {
+/// One ordered operation in a [`DurableMap::commit_batch`] group.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Change<K, V> {
+    /// Insert or replace a value.
     Insert(K, V),
+    /// Remove a key, consuming a sequence even on a miss.
     Remove(K),
+    /// Remove every entry.
     Clear,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record<K, V> {
+struct Record<C> {
     sequence: u64,
-    change: Change<K, V>,
+    change: C,
 }
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, reason)
 }
 
-fn checksum(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |hash, &b| {
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+fn checksum(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &b| {
         (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
     })
 }
 
-fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(value)?;
+fn validate_json<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<()> {
     if bytes.contains(&b'\n') {
         return Err(invalid("embedded line break in a JSON frame"));
     }
-    let hash = checksum(&bytes);
-    writeln!(bytes, "\t{hash:016x}")?;
-    Ok(bytes)
+    serde_json::from_slice::<T>(bytes)
+        .map(drop)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
 }
 
 fn decode<T: DeserializeOwned>(frame: &[u8]) -> io::Result<T> {
     let Some((json, suffix)) = frame.split_last_chunk::<18>() else {
         return Err(invalid("invalid frame length"));
     };
+    verify_suffix(suffix, checksum(FNV_OFFSET, json))?;
+    serde_json::from_slice(json).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+}
+
+fn verify_suffix(suffix: &[u8; 18], expected: u64) -> io::Result<()> {
     if suffix[0] != b'\t' || suffix[17] != b'\n' {
         return Err(invalid("incomplete frame"));
     }
     let hash = std::str::from_utf8(&suffix[1..17])
         .ok()
         .and_then(|s| u64::from_str_radix(s, 16).ok());
-    if hash != Some(checksum(json)) {
+    if hash != Some(expected) {
         return Err(invalid("frame checksum mismatch"));
     }
-    serde_json::from_slice(json).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+    Ok(())
+}
+
+// Serde seeds let us insert each decoded pair directly into the destination.
+// An old JSON producer may emit entries before shard_count. Only that case
+// needs to stage the decoded pairs until the layout becomes known.
+struct Rows<'a, K, V>(&'a ShardedHashMap<K, V>)
+where
+    K: Eq + Hash + Clone + Send + Sync,
+    V: Clone + Send + Sync;
+
+impl<'de, K, V> DeserializeSeed<'de> for Rows<'_, K, V>
+where
+    K: Eq + Hash + Clone + Send + Sync + DeserializeOwned,
+    V: Clone + Send + Sync + DeserializeOwned,
+{
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de, K, V> Visitor<'de> for Rows<'_, K, V>
+where
+    K: Eq + Hash + Clone + Send + Sync + DeserializeOwned,
+    V: Clone + Send + Sync + DeserializeOwned,
+{
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("checkpoint entries")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<(), A::Error> {
+        while let Some((key, value)) = rows.next_element()? {
+            if self.0.insert(key, value).is_some() {
+                return Err(A::Error::custom("duplicate checkpoint key"));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Checkpoint<K, V>(std::marker::PhantomData<(K, V)>);
+
+impl<'de, K, V> Visitor<'de> for Checkpoint<K, V>
+where
+    K: Eq + Hash + Clone + Send + Sync + Serialize + DeserializeOwned,
+    V: Clone + Send + Sync + Serialize + DeserializeOwned,
+{
+    type Value = (ShardedHashMap<K, V>, u64);
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("format-1 checkpoint")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+        let mut format = None;
+        let mut sequence = None;
+        let mut shards = None;
+        let mut map = None;
+        let mut pending = None;
+        while let Some(field) = fields.next_key::<String>()? {
+            match field.as_str() {
+                "format" if format.is_none() => format = Some(fields.next_value::<u32>()?),
+                "sequence" if sequence.is_none() => sequence = Some(fields.next_value()?),
+                "shard_count" if shards.is_none() => shards = Some(fields.next_value::<usize>()?),
+                "entries" if map.is_none() && pending.is_none() => {
+                    if let Some(count) = shards {
+                        let table =
+                            DurableMap::restore(count, Vec::new()).map_err(A::Error::custom)?;
+                        fields.next_value_seed(Rows(&table))?;
+                        map = Some(table);
+                    } else {
+                        pending = Some(fields.next_value()?);
+                    }
+                }
+                _ => return Err(A::Error::custom("unknown or repeated checkpoint field")),
+            }
+        }
+        let (Some(FORMAT), Some(seq), Some(count @ 1..)) = (format, sequence, shards) else {
+            return Err(A::Error::custom("unsupported or invalid checkpoint"));
+        };
+        let map = match (map, pending) {
+            (Some(map), None) => map,
+            (None, Some(entries)) => {
+                DurableMap::restore(count, entries).map_err(A::Error::custom)?
+            }
+            _ => return Err(A::Error::missing_field("entries")),
+        };
+        Ok((map, seq))
+    }
 }
 
 fn sync_directory(directory: &Path) -> io::Result<()> {
@@ -148,6 +243,8 @@ where
 {
     map: ShardedHashMap<K, V>,
     sequence: u64,
+    log_bytes: u64,
+    log_limit: Option<u64>,
     directory: PathBuf,
     file: Option<File>,
     _lock: DirectoryLock,
@@ -193,11 +290,21 @@ where
     fn create_from(directory: &Path, shards: usize, entries: Vec<(K, V)>) -> io::Result<Self> {
         let (directory, lock) = lock_directory(directory)?;
         let map = Self::restore(shards, entries)?;
-        let file = Self::write_snapshot(&directory.join(DATA), 0, &map)?;
+        let path = directory.join(DATA);
+        let file = File::create_new(&path)?;
+        if let Err(error) = Self::write_snapshot(&file, 0, &map) {
+            // Streaming serialization can fail after writing a partial frame.
+            // Only remove a file this call created, never a pre-existing log.
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
         sync_directory(&directory)?;
         Ok(Self {
             map,
             sequence: 0,
+            log_bytes: 0,
+            log_limit: None,
             directory,
             file: Some(file),
             _lock: lock,
@@ -238,6 +345,42 @@ where
         Self::recover(directory.as_ref(), true, minimum_sequence)
     }
 
+    fn read_snapshot(
+        reader: &mut BufReader<&File>,
+    ) -> io::Result<(ShardedHashMap<K, V>, u64, u64)> {
+        // Verify before invoking user Deserialize or Hash. Bounded buffered
+        // passes trade sequential reads for O(largest entry) decode scratch.
+        let len = reader.skip_until(b'\n')? as u64;
+        let json_len = len
+            .checked_sub(18)
+            .ok_or_else(|| invalid("invalid checkpoint length"))?;
+        reader.rewind()?;
+        let mut json = reader.by_ref().take(json_len);
+        let mut hash = FNV_OFFSET;
+        while json.limit() > 0 {
+            let chunk = json.fill_buf()?;
+            if chunk.is_empty() {
+                return Err(invalid("short checkpoint"));
+            }
+            hash = checksum(hash, chunk);
+            let consumed = chunk.len();
+            json.consume(consumed);
+        }
+        let mut suffix = [0; 18];
+        reader.read_exact(&mut suffix)?;
+        verify_suffix(&suffix, hash)?;
+        reader.rewind()?;
+        let mut decoder = serde_json::Deserializer::from_reader(reader.by_ref().take(json_len));
+        let (map, sequence) = decoder
+            .deserialize_map(Checkpoint(std::marker::PhantomData))
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        decoder
+            .end()
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        reader.seek_relative(18)?;
+        Ok((map, sequence, len))
+    }
+
     fn recover(directory: &Path, repair: bool, minimum_sequence: u64) -> io::Result<Self> {
         let (directory, lock) = lock_directory(directory)?;
         let mut file = File::options()
@@ -245,16 +388,8 @@ where
             .write(true)
             .open(directory.join(DATA))?;
         let mut reader = BufReader::new(&file);
-        let mut frame = Vec::new();
-        let mut valid_len = reader.read_until(b'\n', &mut frame)? as u64;
-        let snapshot: Checkpoint<Vec<(K, V)>> = decode(&frame)?;
-        // Release the serialized checkpoint before allocating the live table.
-        drop(frame);
-        if snapshot.format != FORMAT || snapshot.shard_count == 0 {
-            return Err(invalid("unsupported or invalid checkpoint"));
-        }
-        let map = Self::restore(snapshot.shard_count, snapshot.entries)?;
-        let mut sequence = snapshot.sequence;
+        let (map, mut sequence, checkpoint_len) = Self::read_snapshot(&mut reader)?;
+        let mut valid_len = checkpoint_len;
         let mut frame = Vec::new();
         let truncate = loop {
             frame.clear();
@@ -265,7 +400,7 @@ where
             if repair && !frame.ends_with(b"\n") {
                 break true;
             }
-            let record: Record<K, V> = decode(&frame)?;
+            let record: Record<Change<K, V>> = decode(&frame)?;
             if sequence.checked_add(1) != Some(record.sequence) {
                 return Err(invalid("log sequence discontinuity"));
             }
@@ -292,6 +427,8 @@ where
         Ok(Self {
             map,
             sequence,
+            log_bytes: valid_len - checkpoint_len,
+            log_limit: None,
             directory,
             file: Some(file),
             _lock: lock,
@@ -313,6 +450,26 @@ where
         Ok(self.sequence)
     }
 
+    /// Encoded mutation bytes since the last checkpoint, excluding the snapshot.
+    pub fn log_bytes(&self) -> io::Result<u64> {
+        self.check_open()?;
+        Ok(self.log_bytes)
+    }
+
+    /// Bound the mutation log for this handle. Reopening starts without a limit.
+    ///
+    /// Compact immediately if needed and before appending a group that would
+    /// exceed the limit. A group larger than the limit is rejected before
+    /// touching disk. Checkpoint and staging space are additional.
+    pub fn set_log_limit(&mut self, bytes: Option<u64>) -> io::Result<()> {
+        self.check_open()?;
+        if bytes.is_some_and(|n| self.log_bytes > n) {
+            self.checkpoint()?;
+        }
+        self.log_limit = bytes;
+        Ok(())
+    }
+
     /// Read a cloned value from the recovered state.
     pub fn get(&self, key: &K) -> io::Result<Option<V>> {
         self.check_open()?;
@@ -326,17 +483,40 @@ where
 
     /// Durably insert or replace a value and return the previous value.
     pub fn insert(&mut self, key: K, value: V) -> io::Result<Option<V>> {
-        self.commit(Change::Insert(key, value))
+        self.commit([Change::Insert(key, value)])
     }
 
     /// Durably remove a key, returning the previous value.
     pub fn remove(&mut self, key: &K) -> io::Result<Option<V>> {
-        self.commit(Change::Remove(key.clone()))
+        self.commit([Change::Remove(key.clone())])
     }
 
     /// Durably clear the map in a single log record.
     pub fn clear(&mut self) -> io::Result<()> {
-        self.commit(Change::Clear).map(|_| ())
+        self.commit([Change::Clear]).map(|_| ())
+    }
+
+    /// Commit an ordered group with one append and one log synchronization.
+    ///
+    /// Returns the final sequence. An empty group performs no I/O. Input and
+    /// encoding must fit in memory. Validation failure commits nothing. After
+    /// an ambiguous append or publication panic, reopen and inspect the
+    /// sequence before retrying. A complete prefix can survive interruption.
+    ///
+    /// ```no_run
+    /// use starshard::persistence::{Change, DurableMap};
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut map = DurableMap::create("existing-directory", 8)?;
+    /// let seq = map.commit_batch([Change::Insert(1, 10), Change::Remove(2)])?;
+    /// assert_eq!(seq, 2);
+    /// # Ok(()) }
+    /// ```
+    pub fn commit_batch(
+        &mut self,
+        changes: impl IntoIterator<Item = Change<K, V>>,
+    ) -> io::Result<u64> {
+        self.commit(changes.into_iter().collect::<Vec<_>>())?;
+        Ok(self.sequence)
     }
 
     /// Apply exactly the next externally numbered mutation. Reject stale or
@@ -359,7 +539,7 @@ where
             crate::ReplicationOp::Remove { key } => Change::Remove(key),
             crate::ReplicationOp::Clear => Change::Clear,
         };
-        self.commit(change).map(|_| ())
+        self.commit([change]).map(|_| ())
     }
 
     fn apply(map: &ShardedHashMap<K, V>, change: Change<K, V>) -> Option<V> {
@@ -373,15 +553,39 @@ where
         }
     }
 
-    fn commit(&mut self, change: Change<K, V>) -> io::Result<Option<V>> {
-        let sequence = self
-            .sequence()?
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("log sequence exhausted"))?;
-        let record = Record { sequence, change };
-        let bytes = encode(&record)?;
-        // Reject payloads such as non-finite floats encoded by JSON as null.
-        let _: Record<K, V> = decode(&bytes)?;
+    fn commit(
+        &mut self,
+        changes: impl AsRef<[Change<K, V>]> + IntoIterator<Item = Change<K, V>>,
+    ) -> io::Result<Option<V>> {
+        let mut sequence = self.sequence()?;
+        let mut bytes = Vec::new();
+        for change in changes.as_ref() {
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("log sequence exhausted"))?;
+            let start = bytes.len();
+            serde_json::to_writer(&mut bytes, &Record { sequence, change })?;
+            let frame = &bytes[start..];
+            validate_json::<Record<Change<K, V>>>(frame)?;
+            let hash = checksum(FNV_OFFSET, frame);
+            writeln!(bytes, "\t{hash:016x}")?;
+            if self.log_limit.is_some_and(|n| bytes.len() as u64 > n) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "write group exceeds log limit",
+                ));
+            }
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let added = bytes.len() as u64;
+        if self
+            .log_limit
+            .is_some_and(|limit| self.log_bytes > limit - added)
+        {
+            self.checkpoint()?;
+        }
         // Only reinstall the file after publication. On I/O failure or unwind,
         // no further operation can use an ambiguous offset or stale map.
         let mut file = self.file.take().expect("store checked above");
@@ -393,25 +597,44 @@ where
                     format!("ambiguous append, reopen the store: {error}"),
                 )
             })?;
-        let result = Self::apply(&self.map, record.change);
+        let mut result = None;
+        for change in changes {
+            result = Self::apply(&self.map, change);
+        }
         self.sequence = sequence;
+        self.log_bytes += added;
         self.file = Some(file);
         Ok(result)
     }
 
-    fn write_snapshot(path: &Path, sequence: u64, map: &ShardedHashMap<K, V>) -> io::Result<File> {
-        let bytes = encode(&Checkpoint {
-            format: FORMAT,
-            sequence,
-            shard_count: map.shard_count(),
-            entries: map.snapshot_view(),
-        })?;
-        // Never replace a recoverable log with an unreadable checkpoint.
-        let _: Checkpoint<Vec<(K, V)>> = decode(&bytes)?;
-        let mut file = File::create_new(path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(file)
+    fn write_snapshot(file: &File, sequence: u64, map: &ShardedHashMap<K, V>) -> io::Result<()> {
+        // Keep format 1 byte-compatible. Validate one pair at a time, without
+        // retaining a second copy of the entire map or serialized checkpoint.
+        let mut out = BufWriter::new(file);
+        let mut hash = FNV_OFFSET;
+        let mut buf = format!(
+            "{{\"format\":{FORMAT},\"sequence\":{sequence},\"shard_count\":{},\"entries\":[",
+            map.shard_count()
+        )
+        .into_bytes();
+        hash = checksum(hash, &buf);
+        out.write_all(&buf)?;
+        for (i, pair) in map.snapshot_view().iter().enumerate() {
+            buf.clear();
+            if i != 0 {
+                buf.push(b',');
+            }
+            let offset = buf.len();
+            serde_json::to_writer(&mut buf, &pair)?;
+            validate_json::<(K, V)>(&buf[offset..])?;
+            hash = checksum(hash, &buf);
+            out.write_all(&buf)?;
+        }
+        out.write_all(b"]}")?;
+        hash = checksum(hash, b"]}");
+        writeln!(out, "\t{hash:016x}")?;
+        out.flush()?;
+        file.sync_all()
     }
 
     /// Compact the log into a synchronized checkpoint in the same directory.
@@ -427,7 +650,8 @@ where
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let file = Self::write_snapshot(&staging, self.sequence, &self.map)?;
+        let file = File::create_new(&staging)?;
+        Self::write_snapshot(&file, self.sequence, &self.map)?;
         fs::rename(staging, self.directory.join(DATA))?;
         self.file = None;
         sync_directory(&self.directory).map_err(|error| {
@@ -437,6 +661,7 @@ where
             )
         })?;
         self.file = Some(file);
+        self.log_bytes = 0;
         Ok(())
     }
 }
