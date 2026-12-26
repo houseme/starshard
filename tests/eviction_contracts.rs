@@ -589,3 +589,57 @@ mod asynchronous {
         assert_eq!(current, [(1, 11), (2, 12)]);
     }
 }
+
+#[test]
+fn grouped_reads_preserve_lru_order_within_a_shard() {
+    for shards in [4, 4096] {
+        let map = Map::<u64>::try_with_manual_eviction(
+            shards,
+            Identity::default(),
+            SnapshotMode::Cow,
+            options(CapacityPolicy::Lru, Some(3)),
+        )
+        .unwrap();
+        map.batch_insert([(0, 1), (4096, 2), (8192, 3)]);
+        let view = map.snapshot_view();
+        let keys = [0, 4096, 0, 5, 8192, 5];
+        assert_eq!(
+            map.batch_get(&keys),
+            [Some(1), Some(2), Some(1), None, Some(3), None]
+        );
+        let metrics = map.metrics_snapshot();
+        assert_eq!((metrics.hits, metrics.misses), (4, 2));
+        assert_eq!(map.initialized_shards(), 1);
+        assert_eq!(map.snapshot_view().version(), view.version());
+        assert_eq!(map.evict(2), 1);
+        assert_eq!(map.get(&4096), None);
+        assert_eq!(view.len(), 3);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn weighted_trim_keeps_looking_after_the_entry_limit_is_met() {
+    let opts = || options(CapacityPolicy::Fifo, Some(3)).with_memory_budget(8, |_, &v| v as usize);
+    let sync =
+        Map::try_with_manual_eviction(4, Identity::default(), SnapshotMode::Cow, opts()).unwrap();
+    let map = starshard::AsyncShardedHashMap::try_with_manual_eviction(
+        4,
+        Identity::default(),
+        SnapshotMode::Cow,
+        opts(),
+    )
+    .unwrap();
+    for (key, weight) in [(0, 1), (1, 2), (2, 3), (3, 5)] {
+        sync.insert(key, weight);
+        map.insert(key, weight).await;
+    }
+    // The insertion exceeds the entry limit by one, but requires two victims
+    // to restore the weight budget.
+    for metrics in [sync.metrics_snapshot(), map.metrics_snapshot()] {
+        assert_eq!(metrics.evictions, 2);
+    }
+    let keys = [0, 1, 2, 3];
+    assert_eq!(sync.batch_get(&keys), [None, None, Some(3), Some(5)]);
+    assert_eq!(map.batch_get(&keys).await, sync.batch_get(&keys));
+}

@@ -12,7 +12,7 @@ Starshard is a concurrent Rust hash map with synchronous and Tokio APIs. It allo
 
 **2.5.0** reduces work during online resizing, avoids allocating empty shards for conditional misses and protects bulk removals from a failed copy-on-write preparation. See the [changelog](CHANGELOG.md) and [upgrade guide](MIGRATION-1X-TO-2X.md).
 
-[Getting started](#getting-started) · [Operations](#operations) · [Snapshots](#snapshots) · [Resizing](#resizing) · [Eviction](#capacity-eviction) · [Stress tests](#reproducible-stress-runs)
+[Getting started](#getting-started) · [Operations](#operations) · [Snapshots](#snapshots) · [Resizing](#resizing) · [Eviction](#capacity-eviction) · [Stress tests](#reproducible-stress-runs) · [Roadmap](ROADMAP.md)
 
 ## Getting started
 
@@ -61,13 +61,16 @@ async fn main() {
 
 ### Feature flags
 
+The table describes the development checkout. Use a local path dependency for changes since 2.5.0.
+
 | Feature | Capabilities |
 | --- | --- |
 | `rayon` (default) | Parallel collection for large synchronous scans and parallel `IterBuilder` filtering with `lifecycle` |
 | `async` | `AsyncShardedHashMap` backed by Tokio read/write locks |
 | `serde` | Sync map serialization and deserialization, plus serializable snapshot views |
-| `lifecycle` | Operation metrics, allocation statistics, `drain`, capacity policies and maintenance workers |
-| `advanced` | Compare-and-swap, transactions, versioned snapshots and, with `async`, replicated writes |
+| `lifecycle` | Operation metrics, allocation statistics, `drain`, capacity policies, maintenance workers and separate TTL maps |
+| `advanced` | Compare-and-swap, transactions, versioned snapshots, lock timing, resize advice and, with `async`, replicated writes |
+| `persistence` | Versioned JSON checkpoints and a synchronized mutation log. Enables `serde` and `serde_json` |
 | `full` | All of the above |
 
 For a minimal synchronous build, set `default-features = false`. The async API requires `'static` keys and values. Its access methods are asynchronous, while constructors, `shard_count()`, `rebalance_status()` and `rebalance_telemetry()` are synchronous.
@@ -101,7 +104,7 @@ map.entry("jobs").and_modify(|n| *n += 1);
 assert_eq!(map.get(&"jobs"), Some(1));
 ```
 
-- An entry variant records what existed when the handle was created. Each mutating method rechecks the key under lock. A chain of calls has no shared lock across methods.
+- An entry variant records what existed when the handle was created. Each mutating method rechecks the key under lock. A chain of calls has no shared lock across methods. In this checkout, `OccupiedEntry::remove_entry()` and its Tokio counterpart return the key stored at removal time, which can differ from the lookup key even when both compare equal.
 - `compute_if_absent` is an alias for get-or-create. The synchronous `compute_if_present` callback receives `&V` and the async one receives an owned clone. Returning `None` deletes the key.
 - User callbacks running under shard locks must avoid reentering the same map, including through a clone. Keep these callbacks short.
 - `batch_insert` counts new logical keys and the last value for a duplicate key wins. `batch_remove` counts successful deletions. `batch_get` preserves duplicates and returns `None` for each miss.
@@ -130,7 +133,7 @@ assert_ne!(before.version(), map.snapshot_view().version());
 
 Capture locks the directories and reads shards in order across both generations. Writers may wait for this cut. A Cow view supports borrowed traversal after the locks have been released. Keeping old views alive retains their allocations. Before `clear` or `drain` removes entries, all required Cow copies are prepared. A panic while cloning leaves the contents and data version intact.
 
-`shared_snapshot()` materializes an `Arc<Vec<(K, V)>>`. Cached and Cow hits validate the epoch without acquiring routing. `iter()` returns owned copies, as an iterator for sync and a vector for async. `keys()` and `values()` clone only the requested side. With `advanced`, `cow_snapshot()` also uses the materialized representation. Versions identify changes, and `snapshot_at_version` only returns a matching current version.
+`shared_snapshot()` materializes an `Arc<Vec<(K, V)>>`. Cached and Cow hits validate the epoch without acquiring routing. `iter()` returns owned copies, as an iterator for sync and a vector for async. `keys()` and `values()` clone only the requested side. With `advanced`, `cow_snapshot()` also uses the materialized representation. After mutations, `release_stale_snapshot()` drops the map’s stale cache reference without rebuilding it. Previously returned views remain valid. Versions identify changes, and `snapshot_at_version` only returns a matching current version.
 
 With `serde`, a sync map serializes as an object with `shard_count` and `entries`. Deserialization rebuilds the hasher with `S::default()`. Serializing a `SnapshotView` or the async `async_snapshot_serializable().await` wrapper produces an array of key/value pairs. Capture the view first to serialize a Cow snapshot without cloning its entries.
 
@@ -161,7 +164,7 @@ assert_eq!(map.shard_count(), 32);
 
 During migration, new writes target the active layout. Reads check active shards before falling back to previous shards. Ordinary `remove`, `remove_borrowed` and `batch_remove` delete from the generation holding the key, avoiding promotion and allocation of an empty destination. Batch reads hold directories for bounded groups of keys so cold-shard initialization can progress between groups.
 
-`advance_rebalance(n)` counts source slots. `advance_rebalance_with_options` limits entries with `batch_size` and checks `max_pause_ns` at safe boundaries. Zero disables the time cutoff. Lock waits, shard copies and user code can exceed a requested pause. Check `rebalance_telemetry()` for measured pauses and overruns.
+`advance_rebalance(n)` counts source slots. `advance_rebalance_with_options` limits entries with `batch_size` and checks `max_pause_ns` at safe boundaries. Zero disables the time cutoff. Lock waits, shard copies and user code can exceed a requested pause. Check `rebalance_telemetry()` for measured pauses and overruns. Progress is published at batch boundaries, including completed moves on cancellation or unwind.
 
 ### Supervised workers
 
@@ -228,9 +231,36 @@ assert!(matches!(map.execute_transaction(txn), TransactionResult::Committed(()))
 assert!(map.compare_and_swap(&"left", &7, 8).is_success());
 ```
 
-`Transaction::read` adds a participating key and returns no data. A panic can leave earlier operations committed. A failed CAS returns the current value, or the proposed value when the key is absent. `lock_profiles()` currently returns no timing samples.
+`Transaction::read` adds a participating key and returns no data. A panic can leave earlier operations committed. A failed CAS returns the current value, or the proposed value when the key is absent.
 
 With `async` and `advanced`, configure remote replicas via `try_with_replication`. Both replica count and quorum include the primary. Replicated writes apply locally first. A single timeout covers queueing, local application and fanout. Outstanding calls stay ordered across map clones. Errors or cancellation can leave applied writes in place. Ordinary reads and writes stay local. Replication requires Tokio time support and provides neither consensus nor quorum reads.
+
+## Diagnostics and optional controllers
+
+```rust
+use starshard::{ShardedHashMap, autoscale::{AutoScaler, ScaleSample}};
+use std::time::Instant;
+
+let map = ShardedHashMap::new(32);
+map.enable_profiling(true);
+map.insert(1, 10);
+assert!(map.lock_profile_details().iter().any(|s| s.acquisitions > 0));
+map.enable_profiling(false);
+let mut scaler = AutoScaler::new(map.clone(), Default::default())?;
+let report = scaler.tick(ScaleSample {
+    now: Instant::now(), memory_bytes: 0, single_hot_key: false,
+})?;
+assert!(report.worker.is_none());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Lock timing is off by default. `lock_profiles()` summarizes the current active shards. `lock_profile_details()` splits the last two generations by target and access, including wait, hold, cancellation and poison recovery. Tokio counts waits with budget remaining as contention. Waits observed only when the task exhausted its cooperative budget appear separately in `budget_exhausted`. They can include both scheduling and lock delays. Disable to keep completed samples, or use `reset_lock_profiles()` to discard them and ignore older in-flight samples. Instrumentation itself costs time. Internal eviction and replication locks are outside this scope.
+
+Drive `AutoScaler::tick` periodically from your application. Supply current memory usage and a single-hot-key signal. Stable and shrinking layouts use atomic occupancy samples. Only growth candidates with multiple shards scan shard loads for skew. Advice is the default. Call `set_enabled(true)` to allow workers, then retain and join each returned handle. Directory admission checks estimated headroom. Copies during migration can use more memory.
+
+- With `lifecycle`, use `ttl::TtlMap` or `ttl::AsyncTtlMap` for expiration. Their layout is fixed. Reads and snapshots hide expired items immediately. Use `get_and_refresh` for sliding expiry and call `clean_expired(budget)` periodically to reclaim space. A zero count may only mean the scanned slots were idle. Snapshot visibility depends on both version and capture time.
+- With `persistence`, open a dedicated, trusted local directory with `persistence::DurableMap::create` or `open`. This blocking adapter synchronizes each log append before acknowledging it. Keep a stable, JSON-round-trippable schema. `checkpoint()` compacts the log. After an ambiguous write, stop and reopen to check the sequence. If you store the last acknowledged sequence independently, `open_at_least(dir, sequence)` rejects an intact but older log. `repair_incomplete_tail_at_least` checks the same minimum before truncating. Equal sequence numbers cannot distinguish two different histories. See the [recovery contract](src/persistence.rs).
+- With `persistence`, `async` and `advanced`, `DurableReplica::recover(store).await` returns an in-memory primary and a local disk follower. Only replicated operations enter the log. A successful replicated call requires both acknowledgements. A timeout may leave the append in flight. Quiesce writers and reconcile the disk watermark before resuming.
 
 ## Benchmarks
 
@@ -242,6 +272,7 @@ cargo bench --locked --features async --bench bench_main -- batch_reads
 cargo bench --locked --features async --bench bench_main -- batch_mutations
 cargo bench --locked --features async --bench bench_main -- migration_access
 cargo bench --locked --all-features --bench bench_main -- snapshot_rebuild
+cargo bench --locked --all-features --bench bench_main -- global_trim
 ```
 
 ### Reproducible stress runs
@@ -256,6 +287,24 @@ cargo run --locked --release --features advanced --example stress_test_transacti
 ```
 
 Each mixed run checks returned values, successful insertions and deletions, final length and snapshot uniqueness. JSON throughput includes request generation and in-loop checks. Latency samples cover up to 4,096 calls per worker and include clock overhead. The transaction example checks paired updates during concurrent resizing with opposing write orders.
+
+### Batch reads during resizing
+
+Append a read width and a resize interval to any mixed run. Width 1 keeps scalar reads. Widths of 3 or more reserve the last two positions for a permanent hit and a permanent miss. Inserts and removes still operate on one key. A positive interval makes worker zero advance one source slot every N calls, starting at call zero and alternating between adjacent shard counts. Zero disables resizing. The final drain of pending migration work runs outside timing.
+
+```bash
+cargo run --locked --release --all-features --example stress_test -- 8 10000 4096 127 0 99 64 40
+cargo run --locked --release --all-features --example stress_test_async -- 8 10000 4096 127 0 99 64 40
+```
+
+`operations` and latency samples count foreground calls. `key_operations` counts all positions plus single-key writes. `hits` counts positions among `read_probes`. Throughput includes in-loop migration work. See the [measurement plan](ROADMAP.md) for comparison criteria.
+
+For allocation counts, the arguments after the backend are resident entries, iterations, samples, snapshot mode, batch width and shards. Every fourth position misses. The counter pass covers 16 batches. Divide `allocation_calls` by `counter_operations` to obtain calls per batch.
+
+```bash
+cargo run --locked --release --features async --example roadmap_ab_bench -- batch-read sync 1024 1024 7 cow 1024 64
+cargo run --locked --release --features async --example roadmap_ab_bench -- batch-read async 1024 1024 7 cow 1024 64
+```
 
 ### Migration diagnostics
 

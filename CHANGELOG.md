@@ -4,6 +4,37 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Enable lock timing and application-driven resize recommendations with `advanced`. Enable worker startup explicitly and retain the returned handle.
+- Add separate sync and Tokio TTL maps with sliding refresh and budgeted reclamation under `lifecycle`.
+- Add the optional `persistence` feature for blocking local checkpoints, ordered log recovery and 2.5 snapshot import. With `async` and `advanced`, `DurableReplica::recover` restores a strict two-member primary and local disk follower. `full` includes persistence. Default features remain unchanged.
+
+### Changed
+
+- Migration progress is published per batch, including partial work on cancellation and unwind. Timed migrations bound key preparation. Snapshot views skip empty shards, and `release_stale_snapshot` allows explicit cache reclamation.
+- Choose in-place or bucket grouping for bulk writes according to batch density. Bound candidate memory for known-size trims while preserving policy and callback order.
+
+### Fixed
+
+- Separate Tokio cooperative budget exhaustion from observed lock contention. Report the same elapsed time in the migration batch and its telemetry. Cancellation during key cloning stops the worker before it moves a prepared key.
+- Add minimum-sequence checks for opening or repairing a durable log. Recovery can reject an intact stale prefix when the caller supplies an independent watermark.
+- Sync and async occupied entries now return the actual stored key from `remove_entry`, including after reinsertion with an equivalent key or during migration.
+
+### Performance
+
+- Reuse the input buffer for single-shard write batches, even in large directories. Single-key replacement keeps the old value in a caller-owned slot until policy hooks finish.
+- Size weighted eviction candidates from the average entry weight and verify the selected prefix before removal. Avoid scanning shards for stable or shrinking layouts and reading the clock on empty TTL buckets.
+
+- Compute the global weight excess once per exclusive eviction pass. Select a bounded policy prefix for small weighted trims and fall back to full ordering when zero-weight entries leave a shortfall.
+- Poll one Tokio lock future for both timed and untimed acquisitions, preserving cancellation accounting.
+- Use flat position lists for stable batch reads, with direct paths for singleton requests and single-shard maps. Preserve duplicate positions and per-shard access order.
+- For global count-only eviction, select the required victims before sorting them. Tokio avoids a directory-sized scratch buffer and stops routing after the global limit is satisfied.
+
+### Validation
+
+- Add batch allocation diagnostics, concurrent batch reads during online resizing, and Criterion coverage for global eviction. See the [roadmap](ROADMAP.md) for the measurement plan.
+
 ## [2.5.0] - 2026-12-20
 
 ### Upgrade notes

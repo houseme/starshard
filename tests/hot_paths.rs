@@ -418,3 +418,58 @@ async fn async_deletion_and_promotion_linearize_during_resize() {
     );
     assert_eq!(view.iter().filter(|(_, v)| **v == 1).count(), 1024);
 }
+
+#[test]
+fn remove_entry_returns_the_stored_key_even_after_reinsertion() {
+    for migrating in [false, true] {
+        let map = ShardedHashMap::with_snapshot_mode(3, SnapshotMode::Cow);
+        let lookup = Arc::<str>::from("job");
+        map.insert(lookup.clone(), 1);
+        let starshard::Entry::Occupied(handle) = map.entry(lookup.clone()) else {
+            panic!("missing initial key");
+        };
+        assert_eq!(map.remove(&lookup), Some(1));
+        let stored = Arc::<str>::from("job");
+        map.insert(stored.clone(), 2);
+        let view = map.snapshot_view();
+        if migrating {
+            map.start_rebalance_online(7).unwrap();
+        }
+        let (key, value) = handle.remove_entry().unwrap();
+        assert!(Arc::ptr_eq(&key, &stored));
+        assert_eq!(value, 2);
+        assert!(map.is_empty());
+        assert_eq!(view.len(), 1);
+        assert!(map.snapshot_view().version() > view.version());
+        #[cfg(feature = "lifecycle")]
+        assert_eq!(map.metrics_snapshot().total_removes, 2);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_remove_entry_returns_the_stored_key_even_after_reinsertion() {
+    for migrating in [false, true] {
+        let map = starshard::AsyncShardedHashMap::with_snapshot_mode(3, SnapshotMode::Cow);
+        let lookup = Arc::<str>::from("job");
+        map.insert(lookup.clone(), 1).await;
+        let starshard::AsyncEntry::Occupied(handle) = map.entry(lookup.clone()).await else {
+            panic!("missing initial key");
+        };
+        assert_eq!(map.remove(&lookup).await, Some(1));
+        let stored = Arc::<str>::from("job");
+        map.insert(stored.clone(), 2).await;
+        let view = map.snapshot_view().await;
+        if migrating {
+            map.start_rebalance_online(7).await.unwrap();
+        }
+        let (key, value) = handle.remove_entry().await.unwrap();
+        assert!(Arc::ptr_eq(&key, &stored));
+        assert_eq!(value, 2);
+        assert!(map.is_empty().await);
+        assert_eq!(view.len(), 1);
+        assert!(map.snapshot_view().await.version() > view.version());
+        #[cfg(feature = "lifecycle")]
+        assert_eq!(map.metrics_snapshot().total_removes, 2);
+    }
+}

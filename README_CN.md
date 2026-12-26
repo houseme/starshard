@@ -12,7 +12,7 @@ Starshard 是一个支持同步和 Tokio 异步调用的 Rust 并发哈希表。
 
 **2.5.0** 减少了在线迁移时的重复查找和复制。条件更新未命中时保留空槽位，批量清空前先完成写时复制准备。详见[变更记录](CHANGELOG.md)和[升级指南](MIGRATION-1X-TO-2X_CN.md)。
 
-[快速开始](#快速开始) · [常用操作](#常用操作) · [快照](#快照) · [调整分片数量](#调整分片数量) · [容量淘汰](#容量淘汰) · [并发压测](#可复现的并发压测)
+[快速开始](#快速开始) · [常用操作](#常用操作) · [快照](#快照) · [调整分片数量](#调整分片数量) · [容量淘汰](#容量淘汰) · [并发压测](#可复现的并发压测) · [路线图](ROADMAP.md)
 
 ## 快速开始
 
@@ -66,8 +66,9 @@ async fn main() {
 | `rayon`（默认） | 并行收集大型同步快照，配合 `lifecycle` 支持 `IterBuilder` 并行过滤 |
 | `async` | 使用 Tokio 读写锁的 `AsyncShardedHashMap` |
 | `serde` | 同步 map 的序列化和反序列化，以及可序列化的快照视图 |
-| `lifecycle` | 操作计数、内存统计、`drain`、容量策略和维护任务 |
-| `advanced` | 比较交换、事务、版本快照，配合 `async` 支持副本写入 |
+| `lifecycle` | 操作计数、内存统计、`drain`、容量策略、维护任务和独立 TTL 映射 |
+| `advanced` | 比较交换、事务、版本快照、锁计时、扩缩容建议，配合 `async` 支持副本写入 |
+| `persistence` | 版本化 JSON 检查点与同步写入的变更日志，启用 `serde` 和 `serde_json` |
 | `full` | 启用以上全部特性 |
 
 只需要基础同步操作时，可设置 `default-features = false`。异步 map 要求键和值满足 `'static`。数据操作通常需要 `.await`，构造器、`shard_count()`、`rebalance_status()` 和 `rebalance_telemetry()` 可同步调用。
@@ -104,6 +105,7 @@ assert_eq!(map.get(&"jobs"), Some(1));
 - `Entry` 的类型反映句柄创建时的状态。每个修改方法都会在锁内重新检查键，链式调用不会一直持有同一把锁。
 - `compute_if_absent` 等价于缺失时初始化。`compute_if_present` 的同步回调接收 `&V`，异步回调接收复制出的 `V`。回调返回 `None` 时删除该键。
 - 持锁执行的回调应尽量简短，不能通过原 map 或它的克隆再次操作同一张表。
+- 在当前开发版本中，同步和异步 `OccupiedEntry::remove_entry()` 都返回删除时实际存储的键值对。按 `Eq` 相等的查询键和存储键可以携带不同信息。
 - `batch_insert` 返回新增逻辑键数，重复键保留最后写入的值。`batch_remove` 返回实际删除数。`batch_get` 保留输入顺序和重复位置，缺失位置返回 `None`。
 - 分片布局稳定时，批量操作按分片分组。其他调用可以观察到部分完成的批次，取消后已提交的修改仍会保留。`len()` 使用原子计数，写入结束后与实际键数一致。跨键读取需要同一时点的数据时，请使用快照。
 
@@ -130,7 +132,7 @@ assert_ne!(before.version(), map.snapshot_view().version());
 
 捕获时按顺序读取两代目录和分片，写入者可能需要等待。Cow 视图可以在释放锁后借用条目进行遍历，长期持有旧视图会延长旧分片的内存占用。`clear` 和 `drain` 在移除第一条数据前完成所有必要的 Cow 复制。准备期间若 `Clone` 发生 panic，原有数据和版本保持不变。
 
-`shared_snapshot()` 会生成 `Arc<Vec<(K, V)>>`。在 Cached 和 Cow 模式下，缓存命中只需校验版本，无需获取路由锁。`iter()` 返回拥有所有权的条目，同步版返回迭代器，异步版返回向量。`keys()` 和 `values()` 只复制需要的一侧。`advanced` 的 `cow_snapshot()` 也使用已生成的条目向量。版本用于标识变化，`snapshot_at_version` 只返回匹配的当前版本。
+`shared_snapshot()` 会生成 `Arc<Vec<(K, V)>>`。在 Cached 和 Cow 模式下，缓存命中只需校验版本，无需获取路由锁。`iter()` 返回拥有所有权的条目，同步版返回迭代器，异步版返回向量。`keys()` 和 `values()` 只复制需要的一侧。`advanced` 的 `cow_snapshot()` 也使用已生成的条目向量。写入后可用 `release_stale_snapshot()` 释放映射持有的失效缓存引用，已返回的快照仍然有效。版本用于标识变化，`snapshot_at_version` 只返回匹配的当前版本。
 
 启用 `serde` 后，同步 map 序列化为包含 `shard_count` 和 `entries` 的对象，反序列化时通过 `S::default()` 重建哈希器。`SnapshotView` 和异步 `async_snapshot_serializable().await` 返回的包装类型都序列化为键值对数组。先捕获 Cow 视图再序列化可避免复制键和值。
 
@@ -161,7 +163,7 @@ assert_eq!(map.shard_count(), 32);
 
 迁移开始后，新写入进入当前代。读取先查当前代，未命中时回查上一代。普通 `remove`、`remove_borrowed` 和 `batch_remove` 直接从键所在的一代删除，省去搬迁和创建空目标分片的开销。批量读取分组持有目录锁，冷分片可以在组间初始化。
 
-`advance_rebalance(n)` 按源槽位计数。`advance_rebalance_with_options` 通过 `batch_size` 限制条目数，在安全提交边界检查 `max_pause_ns`。传入 0 关闭时间限制。锁等待、分片复制和用户代码可能使实际耗时超过预算，可用 `rebalance_telemetry()` 查看实测暂停时间和超限次数。
+`advance_rebalance(n)` 按源槽位计数。`advance_rebalance_with_options` 通过 `batch_size` 限制条目数，在安全提交边界检查 `max_pause_ns`。传入 0 关闭时间限制。锁等待、分片复制和用户代码可能使实际耗时超过预算，可用 `rebalance_telemetry()` 查看实测暂停时间和超限次数。进度在批次边界公布，取消或异常展开时也会计入已经完成的搬迁。
 
 ### 后台迁移任务
 
@@ -228,9 +230,38 @@ assert!(matches!(map.execute_transaction(txn), TransactionResult::Committed(()))
 assert!(map.compare_and_swap(&"left", &7, 8).is_success());
 ```
 
-`Transaction::read` 将键加入事务涉及的范围，不返回读取结果。发生 panic 时，已执行的操作可能已提交。CAS 失败时返回当前值，键缺失时返回拟写入的新值。`lock_profiles()` 目前不提供耗时样本。
+`Transaction::read` 将键加入事务涉及的范围，不返回读取结果。发生 panic 时，已执行的操作可能已提交。CAS 失败时返回当前值，键缺失时返回拟写入的新值。
 
 同时启用 `async` 和 `advanced` 后，可通过 `try_with_replication` 配置远端副本。副本总数与写入法定数量均包含主节点。复制写入先在本地执行，排队、本地应用和远端分发共用一个超时。不同 map 句柄上的复制写入保持顺序。失败或取消可能保留已经应用的写入。普通读写只访问本地。副本写入需要 Tokio 时间驱动，当前不提供共识协议或法定数量读取。
+
+## 诊断与可选功能
+
+以下接口适用于当前开发版本。请使用本地路径依赖验证。
+
+```rust
+use starshard::{ShardedHashMap, autoscale::{AutoScaler, ScaleSample}};
+use std::time::Instant;
+
+let map = ShardedHashMap::new(32);
+map.enable_profiling(true);
+map.insert(1, 10);
+assert!(map.lock_profile_details().iter().any(|s| s.acquisitions > 0));
+map.enable_profiling(false);
+let mut scaler = AutoScaler::new(map.clone(), Default::default())?;
+let report = scaler.tick(ScaleSample {
+    now: Instant::now(), memory_bytes: 0, single_hot_key: false,
+})?;
+assert!(report.worker.is_none());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+锁计时默认关闭。`lock_profiles()` 汇总当前代活动分片，`lock_profile_details()` 按最近两代、锁类型和读写方向统计等待、持有、取消和中毒恢复。Tokio 在仍有协作预算时出现等待才计入竞争。只在预算耗尽时等待的获取单列为 `budget_exhausted`，这类样本也可能包含锁等待。关闭时保留已完成样本，`reset_lock_profiles()` 会清空记录并丢弃此前在途样本。采集有额外成本，内部淘汰与复制锁不在统计范围。
+
+应用周期调用 `AutoScaler::tick`，传入当前内存用量和是否存在单键热点。稳定或缩容时只需采样原子计数，多分片增长候选才扫描负载偏斜。默认只返回建议。调用 `set_enabled(true)` 后才允许启动任务，调用者须保留返回的句柄并等待结束。启动前按新目录估算剩余内存，迁移中的复制仍可能额外占用内存。
+
+- 启用 `lifecycle` 后使用固定分片的 `ttl::TtlMap` 或 `ttl::AsyncTtlMap`。过期条目立即对读取和快照不可见。`get_and_refresh` 支持滑动过期，应用定期调用 `clean_expired(budget)` 回收空间。返回 0 可能只代表本次扫到了空闲分片。判断两次快照内容是否可能不同，需同时考虑版本和捕获时间。
+- 启用 `persistence` 后，使用 `persistence::DurableMap::create` 或 `open` 操作可信的本地专用目录。该阻塞式适配器在每次日志同步后确认，键值必须支持稳定的 JSON 往返转换。用 `checkpoint()` 压缩日志。写入结果不确定时应停写、重开并核对序号。若独立保存了该数据流最近确认的序号，`open_at_least(dir, sequence)` 可拒绝完整但较旧的日志。`repair_incomplete_tail_at_least` 会在截断前先检查该下限。序号相同的不同历史无法仅凭序号区分。详见[恢复契约](src/persistence.rs)。
+- 同时启用 `persistence`、`async` 和 `advanced` 后，`DurableReplica::recover(store).await` 返回内存主表和本地磁盘副本。只有副本写入接口进入日志，成功需要两端确认。超时时磁盘操作可能仍在进行，应先停写并核对落盘序号。
 
 ## 基准测试
 
@@ -242,6 +273,7 @@ cargo bench --locked --features async --bench bench_main -- batch_reads
 cargo bench --locked --features async --bench bench_main -- batch_mutations
 cargo bench --locked --features async --bench bench_main -- migration_access
 cargo bench --locked --all-features --bench bench_main -- snapshot_rebuild
+cargo bench --locked --all-features --bench bench_main -- global_trim
 ```
 
 ### 可复现的并发压测
@@ -256,6 +288,24 @@ cargo run --locked --release --features advanced --example stress_test_transacti
 ```
 
 每轮混合压测都校验返回值、实际新增和删除数、最终长度及快照键唯一性。JSON 吞吐包含请求生成和循环内校验。每个线程或任务最多采样 4,096 次调用，延迟包含计时开销。事务示例在调整分片数量期间让不同线程以相反顺序写入成对的键，检查快照能否同时看到一对更新。
+
+### 迁移期间的批量读取
+
+前三个混合压测示例可在种子后追加读取宽度和迁移间隔。宽度 1 保留单键读取。宽度至少为 3 时，每批末尾两个位置分别检查固定命中和固定未命中，写入和删除始终只操作单键。间隔为 0 时关闭迁移。正数 N 表示线程或任务 0 从第 0 次调用开始，每 N 次调用推进一个源槽位，在两个相邻分片数之间往返。收尾阶段在计时外完成未结束的迁移。
+
+```bash
+cargo run --locked --release --all-features --example stress_test -- 8 10000 4096 127 0 99 64 40
+cargo run --locked --release --all-features --example stress_test_async -- 8 10000 4096 127 0 99 64 40
+```
+
+`operations` 和延迟按前台调用统计，`key_operations` 计入全部读取位置和单键写操作，`hits` 对应 `read_probes` 中的命中位置数。吞吐包含循环内的迁移开销。对照条件见[路线图](ROADMAP.md)。
+
+单独测分配时，运行时之后的参数为驻留条目数、迭代数、样本数、快照模式、批宽和分片数。每第四个位置固定未命中。计数阶段单独执行 16 批，`allocation_calls / counter_operations` 为每批分配调用数。
+
+```bash
+cargo run --locked --release --features async --example roadmap_ab_bench -- batch-read sync 1024 1024 7 cow 1024 64
+cargo run --locked --release --features async --example roadmap_ab_bench -- batch-read async 1024 1024 7 cow 1024 64
+```
 
 ### 迁移诊断
 

@@ -129,7 +129,7 @@ async fn cached_snapshot_hits_complete_while_a_writer_holds_shared_routing() {
         assert!(Arc::ptr_eq(&cached, &hit));
         drop(snapshot);
 
-        let mut entries = Box::pin(map.iter());
+        let mut entries = std::pin::pin!(map.iter());
         let std::task::Poll::Ready(entries) = poll_once(entries.as_mut()) else {
             panic!("a cached owned snapshot waited for an unrelated writer");
         };
@@ -333,20 +333,20 @@ async fn all_versioned_snapshot_hits_share_the_validated_epoch() {
         let version = map.versioned_snapshot().await.version();
         let writer = hold_writer(map.clone()).await;
 
-        let mut cow = Box::pin(map.cow_snapshot());
+        let mut cow = std::pin::pin!(map.cow_snapshot());
         let std::task::Poll::Ready(cow) = poll_once(cow.as_mut()) else {
             panic!("a valid COW snapshot waited for an unrelated writer");
         };
         assert_eq!(cow.version(), version);
         assert!(cow.iter().any(|entry| *entry == (0, 10)));
 
-        let mut isolated = Box::pin(map.versioned_snapshot());
+        let mut isolated = std::pin::pin!(map.versioned_snapshot());
         let std::task::Poll::Ready(isolated) = poll_once(isolated.as_mut()) else {
             panic!("a valid versioned snapshot waited for an unrelated writer");
         };
         assert_eq!(isolated.version(), version);
 
-        let mut requested = Box::pin(map.snapshot_at_version(version));
+        let mut requested = std::pin::pin!(map.snapshot_at_version(version));
         let std::task::Poll::Ready(Some(requested)) = poll_once(requested.as_mut()) else {
             panic!("a valid requested snapshot waited for an unrelated writer");
         };

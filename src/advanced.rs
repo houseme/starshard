@@ -224,6 +224,22 @@ where
     /// applied its operation; the framework provides no rollback or consensus.
     async fn replicate(&self, op: ReplicationOp<K, V>) -> Result<(), ReplicaError>;
 
+    /// Apply an operation at the primary's sequence number, starting at one.
+    /// Existing replicas may ignore this hint. Durable replicas must reject
+    /// gaps and duplicates and acknowledge only after synchronization.
+    #[cfg(feature = "persistence")]
+    async fn replicate_ordered(
+        &self,
+        _sequence: u64,
+        op: ReplicationOp<K, V>,
+    ) -> Result<(), ReplicaError>
+    where
+        K: 'static,
+        V: 'static,
+    {
+        self.replicate(op).await
+    }
+
     /// Fetch current state
     async fn fetch_state(&self) -> Result<Vec<(K, V)>, ReplicaError>;
 

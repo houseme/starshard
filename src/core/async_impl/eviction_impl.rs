@@ -226,7 +226,7 @@ where
         for (position, guard) in guards.iter().enumerate() {
             plans.extend(
                 self.lifecycle
-                    .candidates_for_keys(policy, guard.keys())
+                    .candidates_for_keys(policy, guard.keys(), guard.len() - limit)
                     .into_iter()
                     .map(|candidate| (candidate, position)),
             );
@@ -297,7 +297,7 @@ where
         if !self.lifecycle.dirty()
             && config.max_items_per_shard.is_none()
             && entry_limit.is_none_or(|limit| self.total_len.load(Ordering::Relaxed) <= limit)
-            && !self.lifecycle.over_memory_budget()
+            && self.lifecycle.excess_weight() == 0
         {
             self.lifecycle.mark_maintained(observed);
             // No map lock is held here. Flush retired policy keys even when
@@ -334,42 +334,42 @@ where
             .or_else(|| self.lifecycle.policy())
             .expect("configured maps have a policy");
         let current_len = self.total_len.load(Ordering::Relaxed);
-        let only_one_global_victim = config.max_items_per_shard.is_none()
-            && self.lifecycle.memory_budget().is_none()
-            && entry_limit.is_some_and(|limit| current_len.checked_sub(limit) == Some(1));
-        let candidates = if only_one_global_victim {
-            // The exclusive routing guard makes the minimum's rank stable;
-            // avoid materializing and sorting the full metadata population.
-            self.lifecycle
-                .minimum_candidate(policy)
-                .into_iter()
-                .collect()
-        } else {
-            self.lifecycle.candidates(policy)
-        };
-        let mut counts = vec![0usize; self.shard_count()];
-        let mut weighted = 0u128;
-        let mut routed = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            let hash = self.hasher.hash_one(candidate.key.as_ref());
-            let index = (hash % counts.len() as u64) as usize;
-            counts[index] += 1;
-            weighted += candidate.weight as u128;
-            routed.push((candidate, hash, index));
+        let excess_count = entry_limit.map_or(0, |limit| current_len.saturating_sub(limit));
+        let mut excess_weight = self.lifecycle.excess_weight();
+        let candidates = self
+            .lifecycle
+            .eviction_candidates(policy, excess_count, excess_weight);
+        // Only shard limits require routing every candidate. A global trim can
+        // stop at its last victim, even with a large, mostly empty directory.
+        let mut counts = Vec::new();
+        let mut hashes = Vec::new();
+        if config.max_items_per_shard.is_some() {
+            counts.resize(active.len(), 0usize);
+            hashes.reserve(candidates.len());
+            for candidate in &candidates {
+                let hash = self.hasher.hash_one(candidate.key.as_ref());
+                counts[(hash % active.len() as u64) as usize] += 1;
+                hashes.push(hash);
+            }
         }
-        // Candidate count may be one even when the map contains many entries.
         let mut remaining = current_len;
         let mut shard_arcs = Vec::new();
-        for (candidate, hash, index) in routed {
-            let over_entries = entry_limit.is_some_and(|limit| remaining > limit);
-            let over_shard = config
-                .max_items_per_shard
-                .is_some_and(|limit| counts[index] > limit);
-            let over_weight = self
-                .lifecycle
-                .memory_budget()
-                .is_some_and(|budget| weighted > budget as u128);
-            if !(over_entries || over_shard || over_weight) {
+        for (position, candidate) in candidates.into_iter().enumerate() {
+            let over_global =
+                entry_limit.is_some_and(|limit| remaining > limit) || excess_weight != 0;
+            if !over_global && config.max_items_per_shard.is_none() {
+                break;
+            }
+            let hash = hashes
+                .get(position)
+                .copied()
+                .unwrap_or_else(|| self.hasher.hash_one(candidate.key.as_ref()));
+            let index = (hash % active.len() as u64) as usize;
+            if !over_global
+                && config
+                    .max_items_per_shard
+                    .is_some_and(|limit| counts[index] <= limit)
+            {
                 continue;
             }
             if !self.lifecycle.validate(&candidate) {
@@ -391,15 +391,15 @@ where
                     location = Some((true, old_index, shard.clone()));
                 }
             }
-            if let Some((old, index, shard)) = location {
-                shard_arcs.push(((old, index), shard));
-                plans.push((candidate, (old, index)));
+            if let Some((old, physical, shard)) = location {
+                shard_arcs.push(((old, physical), shard));
                 remaining -= 1;
-                weighted -= plans.last().expect("candidate was added").0.weight as u128;
-                // Index here is physical for a previous shard; budgets always
-                // use the destination-generation routing of the same hash.
-                let logical_index = (hash % counts.len() as u64) as usize;
-                counts[logical_index] -= 1;
+                excess_weight = excess_weight.saturating_sub(candidate.weight as u128);
+                // Previous-generation entries count against the destination.
+                if config.max_items_per_shard.is_some() {
+                    counts[index] -= 1;
+                }
+                plans.push((candidate, (old, physical)));
             } else {
                 self.lifecycle.mark_dirty();
             }

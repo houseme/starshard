@@ -25,8 +25,9 @@ impl<K, V, S> SnapshotView<K, V, S> {
         shards: Vec<Arc<HashMap<K, V, S>>>,
         version: u64,
         shard_count: usize,
+        len: usize,
     ) -> Self {
-        let len = shards.iter().map(|shard| shard.len()).sum();
+        debug_assert_eq!(len, shards.iter().map(|shard| shard.len()).sum::<usize>());
         Self {
             shards: Arc::new(shards),
             len,

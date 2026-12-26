@@ -335,11 +335,12 @@ mod advanced_tests {
         map.insert("b".into(), 2);
 
         let profiles = map.lock_profiles();
+        assert_eq!(profiles.iter().map(|p| p.writes).sum::<u64>(), 2);
         for profile in profiles {
             assert!(profile.shard_id < 8);
             assert_eq!(profile.contention_count, 0);
             assert_eq!(profile.reads, 0);
-            assert_eq!(profile.writes, 0);
+            assert!(profile.writes > 0);
         }
     }
 
@@ -536,7 +537,8 @@ mod advanced_tests {
             map.insert("a".into(), 1).await;
 
             let profiles = map.lock_profiles().await;
-            assert!(profiles.is_empty());
+            assert_eq!(profiles.len(), 1);
+            assert_eq!(profiles[0].writes, 1);
         }
 
         // ========== Replication Tests ==========

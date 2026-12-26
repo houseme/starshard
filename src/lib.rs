@@ -8,8 +8,9 @@ Features
 - `async`: enables `AsyncShardedHashMap` backed by `tokio::sync::RwLock`.
 - `rayon`: enables parallel large synchronous snapshots and optional iterator-builder filtering.
 - `serde` serializes views and supports sync map round trips.
-- `lifecycle` adds capacity policies, maintenance workers, metrics and drain.
-- `advanced` adds transactions, CAS, versioned snapshots and optional async replication.
+- `lifecycle` adds capacity policies, maintenance workers, TTL maps, metrics and drain.
+- `advanced` adds transactions, CAS, versioned snapshots, lock timing, scaling and optional async replication.
+- `persistence` adds a blocking durable map with versioned checkpoints and ordered recovery.
 - `full` enables all of these features.
 
 Serde Semantics
@@ -181,6 +182,25 @@ pub mod eviction;
 #[cfg(feature = "advanced")]
 pub mod advanced;
 
+#[cfg(feature = "advanced")]
+mod profiling;
+#[cfg(feature = "advanced")]
+pub use profiling::{LockAccess, LockProfileDetail, LockTarget};
+
+/// Opt-in load-based recommendations and supervised resizing.
+#[cfg(feature = "advanced")]
+pub mod autoscale;
+
+/// Expiring maps with explicit expiry and refresh operations.
+#[cfg(feature = "lifecycle")]
+pub mod ttl;
+
+/// Versioned checkpoints and ordered local recovery.
+#[cfg(feature = "persistence")]
+pub mod persistence;
+#[cfg(all(feature = "persistence", feature = "async", feature = "advanced"))]
+pub use core::replication::durable::DurableReplica;
+
 // Re-export key v0.9.0 types
 #[cfg(all(feature = "lifecycle", feature = "async"))]
 pub use eviction::AsyncEvictionHandle;
@@ -255,7 +275,7 @@ where
     #[cfg(feature = "lifecycle")]
     lifecycle_owner: Option<Arc<crate::eviction::scheduler::SchedulerOwner>>,
     #[cfg(feature = "advanced")]
-    profiling_enabled: Arc<std::sync::atomic::AtomicBool>,
+    profiling: Arc<profiling::Profiler>,
 }
 
 mod core;
@@ -298,7 +318,7 @@ where
     #[cfg(feature = "lifecycle")]
     lifecycle_owner: Option<Arc<crate::eviction::scheduler::SchedulerOwner>>,
     #[cfg(feature = "advanced")]
-    profiling_enabled: Arc<std::sync::atomic::AtomicBool>,
+    profiling: Arc<profiling::Profiler>,
     #[cfg(feature = "advanced")]
     replicas: ReplicaList<K, V>,
     #[cfg(feature = "advanced")]

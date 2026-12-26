@@ -143,10 +143,10 @@ where
         self.map.remove(&self.key)
     }
 
-    /// Removes this entry and returns the key/value pair if it still exists.
+    /// Removes and returns the currently stored pair, including the stored key.
+    /// An equivalent lookup key may carry different data.
     pub fn remove_entry(self) -> Option<(K, V)> {
-        let value = self.map.remove(&self.key)?;
-        Some((self.key, value))
+        self.map.remove_pair(&self.key)
     }
 }
 

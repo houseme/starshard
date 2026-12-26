@@ -143,6 +143,72 @@ fn policy_rank(
     }
 }
 
+/// When k victims are known, keep at most 2k candidates during a scan.
+/// Partitioning after each k new admissions is linear over the whole scan.
+/// A discarded candidate can never outrank the k better entries already seen.
+struct VictimSelection<K> {
+    policy: CapacityPolicy,
+    limit: usize,
+    cutoff: Option<(u64, u64, u64)>,
+    items: Vec<EvictionCandidate<K>>,
+}
+
+impl<K> VictimSelection<K> {
+    fn new(policy: CapacityPolicy, limit: usize, population: usize) -> Self {
+        debug_assert!(limit > 0);
+        Self {
+            policy,
+            limit,
+            cutoff: None,
+            items: Vec::with_capacity(population.min(limit.saturating_mul(2))),
+        }
+    }
+
+    fn consider(&mut self, entry: &Entry<K>, hash: u64, epoch: u64) {
+        let accessed = entry.accessed.load(Ordering::Relaxed);
+        let frequency = entry.frequency.load(Ordering::Relaxed);
+        if let Some(cutoff) = self.cutoff
+            && policy_rank(
+                self.policy,
+                entry.inserted,
+                accessed,
+                frequency,
+                entry.incarnation,
+            ) >= cutoff
+        {
+            return;
+        }
+        self.items.push(EvictionCandidate {
+            key: entry.key.clone(),
+            weight: entry.weight,
+            hash,
+            epoch,
+            incarnation: entry.incarnation,
+            inserted: entry.inserted,
+            accessed,
+            frequency,
+        });
+        if self.items.len() == self.limit.saturating_mul(2) {
+            let (_, worst, _) = self
+                .items
+                .select_nth_unstable_by_key(self.limit - 1, |c| c.rank(self.policy));
+            self.cutoff = Some(worst.rank(self.policy));
+            self.items.truncate(self.limit);
+        }
+    }
+
+    fn finish(mut self) -> Vec<EvictionCandidate<K>> {
+        if self.items.len() > self.limit {
+            self.items
+                .select_nth_unstable_by_key(self.limit, |c| c.rank(self.policy));
+            self.items.truncate(self.limit);
+        }
+        // Callback order is observable even when selection uses partial ranks.
+        self.items.sort_unstable_by_key(|c| c.rank(self.policy));
+        self.items
+    }
+}
+
 pub(crate) struct MutationTicket<'a> {
     dirty: Option<&'a AtomicU64>,
     finished: bool,
@@ -334,9 +400,10 @@ impl<K, V> LifecycleState<K, V> {
         self.exact_weight().min(usize::MAX as u128) as usize
     }
 
-    pub(crate) fn over_memory_budget(&self) -> bool {
-        self.memory_budget()
-            .is_some_and(|budget| self.exact_weight() > budget as u128)
+    pub(crate) fn excess_weight(&self) -> u128 {
+        self.memory_budget().map_or(0, |budget| {
+            self.exact_weight().saturating_sub(budget as u128)
+        })
     }
 
     pub(crate) fn runtime_stats(&self) -> EvictionRuntimeStats {
@@ -590,49 +657,94 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         }
     }
 
-    pub(crate) fn candidates(&self, policy: CapacityPolicy) -> Vec<EvictionCandidate<K>> {
+    /// Routing stays exclusive until removal. Estimate a prefix in entries,
+    /// then verify its actual weight before committing any removals.
+    pub(crate) fn eviction_candidates(
+        &self,
+        policy: CapacityPolicy,
+        excess_count: usize,
+        excess_weight: u128,
+    ) -> Vec<EvictionCandidate<K>> {
+        let Some(configured) = self.configured.get() else {
+            return Vec::new();
+        };
+        if configured.options.config().max_items_per_shard.is_some() {
+            return self.candidates(policy, None);
+        }
+        let mut limit = excess_count;
+        if excess_weight != 0 {
+            // Reconstruct the total without scanning the stripes again. The
+            // mean is exact for uniform payloads in any weight unit.
+            let total = configured.options.memory_budget().unwrap_or(0) as u128 + excess_weight;
+            let entries = configured.entries.load(Ordering::Relaxed).max(1) as u128;
+            let mean = (total / entries).max(1);
+            limit = limit.max(usize::try_from(excess_weight.div_ceil(mean)).unwrap_or(usize::MAX));
+        }
+        let selected = self.candidates(policy, Some(limit));
+        if excess_weight > 0
+            && selected.len() == limit
+            && selected.iter().map(|c| c.weight as u128).sum::<u128>() < excess_weight
+        {
+            drop(selected);
+            return self.candidates(policy, None);
+        }
+        selected
+    }
+
+    fn candidates(
+        &self,
+        policy: CapacityPolicy,
+        limit: Option<usize>,
+    ) -> Vec<EvictionCandidate<K>> {
         let Some(configured) = self.configured.get() else {
             return Vec::new();
         };
         if self.dirty() {
             return Vec::new();
         }
+        match limit {
+            Some(0) => return Vec::new(),
+            Some(1) => return self.minimum_candidate(policy).into_iter().collect(),
+            _ => {}
+        }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let mut candidates = Vec::with_capacity(configured.entries.load(Ordering::Relaxed));
+        let mut candidates = VictimSelection::new(
+            policy,
+            limit.unwrap_or(usize::MAX),
+            configured.entries.load(Ordering::Relaxed),
+        );
         for stripe in &configured.stripes {
             let stripe = stripe.read().unwrap_or_else(|e| e.into_inner());
             for (&hash, bucket) in &stripe.buckets {
                 for entry in bucket {
-                    candidates.push(EvictionCandidate {
-                        key: entry.key.clone(),
-                        weight: entry.weight,
-                        hash,
-                        epoch,
-                        incarnation: entry.incarnation,
-                        inserted: entry.inserted,
-                        accessed: entry.accessed.load(Ordering::Relaxed),
-                        frequency: entry.frequency.load(Ordering::Relaxed),
-                    });
+                    candidates.consider(entry, hash, epoch);
                 }
             }
         }
-        candidates.sort_unstable_by_key(|candidate| candidate.rank(policy));
-        candidates
+        candidates.finish()
     }
 
     /// Select one victim without allocating or sorting all candidate entries.
     /// The caller must hold exclusive routing for the entire scan and removal.
-    pub(crate) fn minimum_candidate(&self, policy: CapacityPolicy) -> Option<EvictionCandidate<K>> {
+    fn minimum_candidate(&self, policy: CapacityPolicy) -> Option<EvictionCandidate<K>> {
         let configured = self.configured.get()?;
         if self.dirty() {
             return None;
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let mut minimum: Option<EvictionCandidate<K>> = None;
+        let mut minimum = None;
+        let mut best_rank = None;
         for stripe in &configured.stripes {
             let stripe = stripe.read().unwrap_or_else(|e| e.into_inner());
             for (&hash, bucket) in &stripe.buckets {
                 for entry in bucket {
+                    // FIFO ignores recency and frequency. Skip their atomic
+                    // loads when the insertion time already rules out a win.
+                    if policy == CapacityPolicy::Fifo
+                        && best_rank.is_some_and(|(age, _, _)| age < entry.inserted)
+                    {
+                        continue;
+                    }
                     let accessed = entry.accessed.load(Ordering::Relaxed);
                     let frequency = entry.frequency.load(Ordering::Relaxed);
                     let rank = policy_rank(
@@ -642,7 +754,8 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
                         frequency,
                         entry.incarnation,
                     );
-                    if minimum.as_ref().is_none_or(|old| rank < old.rank(policy)) {
+                    if best_rank.is_none_or(|best| rank < best) {
+                        best_rank = Some(rank);
                         minimum = Some(EvictionCandidate {
                             key: entry.key.clone(),
                             weight: entry.weight,
@@ -667,6 +780,7 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         &self,
         policy: CapacityPolicy,
         keys: I,
+        excess: usize,
     ) -> Vec<EvictionCandidate<K>>
     where
         K: 'a,
@@ -675,12 +789,14 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         let Some(configured) = self.configured.get() else {
             return Vec::new();
         };
-        if self.dirty() {
+        if excess == 0 || self.dirty() {
             return Vec::new();
         }
         let epoch = self.epoch.load(Ordering::Acquire);
         let keys = keys.into_iter();
-        let mut candidates = Vec::with_capacity(
+        let mut candidates = VictimSelection::new(
+            policy,
+            excess,
             keys.size_hint()
                 .0
                 .min(configured.entries.load(Ordering::Relaxed)),
@@ -695,20 +811,10 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
                 .get(&hash)
                 .and_then(|bucket| bucket.iter().find(|entry| *entry.key == *key))
             {
-                candidates.push(EvictionCandidate {
-                    key: entry.key.clone(),
-                    weight: entry.weight,
-                    hash,
-                    epoch,
-                    incarnation: entry.incarnation,
-                    inserted: entry.inserted,
-                    accessed: entry.accessed.load(Ordering::Relaxed),
-                    frequency: entry.frequency.load(Ordering::Relaxed),
-                });
+                candidates.consider(entry, hash, epoch);
             }
         }
-        candidates.sort_unstable_by_key(|candidate| candidate.rank(policy));
-        candidates
+        candidates.finish()
     }
 
     pub(crate) fn validate(&self, candidate: &EvictionCandidate<K>) -> bool {
@@ -889,7 +995,7 @@ mod tests {
         state.record_insert(state.prepare_insert(&Key(1), &0), false);
         assert_eq!(bucket_shape().0, 2);
         state.reconcile(&[(Arc::new(Key(0)), 0), (Arc::new(Key(1)), 0)]);
-        let candidates = state.candidates(CapacityPolicy::Fifo);
+        let candidates = state.candidates(CapacityPolicy::Fifo, None);
         assert_eq!(
             candidates
                 .iter()
@@ -1003,7 +1109,7 @@ mod tests {
         let ticket = state.mutation();
         let prepared = state.prepare_insert(&key.to_owned(), &weight);
         let replaced = state
-            .candidates(CapacityPolicy::Fifo)
+            .candidates(CapacityPolicy::Fifo, None)
             .iter()
             .any(|candidate| candidate.key.as_str() == key);
         state.record_insert(prepared, replaced);
@@ -1020,7 +1126,7 @@ mod tests {
 
     fn ordered(state: &LifecycleState<String, usize>, policy: CapacityPolicy) -> Vec<String> {
         state
-            .candidates(policy)
+            .candidates(policy, None)
             .into_iter()
             .map(|candidate| candidate.key.as_ref().clone())
             .collect()
@@ -1042,6 +1148,116 @@ mod tests {
     }
 
     #[test]
+    fn count_only_trim_matches_the_full_policy_order() {
+        let state = state(CapacityPolicy::Lru);
+        for i in 0..257 {
+            let key = i.to_string();
+            insert(&state, &key, 0);
+            for _ in 0..i % 5 {
+                state.record_read(&key, true);
+            }
+        }
+        for policy in [
+            CapacityPolicy::Lru,
+            CapacityPolicy::Lfu,
+            CapacityPolicy::Fifo,
+        ] {
+            let full = ordered(&state, policy);
+            for n in [0, 1, 2, 13, 128, 256, 257, usize::MAX] {
+                let candidates = state.candidates(policy, Some(n));
+                if n > 1 {
+                    assert!(candidates.capacity() <= n.saturating_mul(2));
+                }
+                let selected: Vec<_> = candidates
+                    .into_iter()
+                    .map(|candidate| candidate.key.as_ref().clone())
+                    .collect();
+                assert_eq!(selected, full[..n.min(full.len())], "{policy:?}, n={n}");
+                // Descending rank forces every subsequent key through the
+                // cutoff, exercising repeated compaction of a single hot shard.
+                let local = state.candidates_for_keys(policy, full.iter().rev(), n);
+                assert!(local.capacity() <= n.saturating_mul(2));
+                let selected = local.iter().map(|entry| entry.key.as_ref());
+                assert!(selected.eq(full.iter().take(n)), "{policy:?}, local n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn changing_the_weight_unit_does_not_expand_uniform_trims() {
+        for unit in [1, 4096, 1 << 20] {
+            let state = LifecycleState::new();
+            state
+                .configure(
+                    EvictionOptions::new(EvictionConfig {
+                        background_enabled: false,
+                        ..EvictionConfig::default()
+                    })
+                    .with_memory_budget(60 * unit, |_: &String, weight: &usize| *weight),
+                )
+                .unwrap();
+            for i in 0..64 {
+                insert(&state, &i.to_string(), unit);
+            }
+            for count in [0, 2, 9] {
+                let selected =
+                    state.eviction_candidates(CapacityPolicy::Fifo, count, state.excess_weight());
+                let needed = count.max(4);
+                assert_eq!(selected.len(), needed);
+                assert!(selected.capacity() <= 2 * needed);
+                assert!(
+                    selected
+                        .iter()
+                        .enumerate()
+                        .all(|(i, c)| *c.key == i.to_string())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_selection_retains_the_required_policy_prefix() {
+        let state = LifecycleState::new();
+        state
+            .configure(
+                EvictionOptions::new(EvictionConfig {
+                    background_enabled: false,
+                    ..EvictionConfig::default()
+                })
+                .with_memory_budget(32, |_: &String, weight: &usize| *weight),
+            )
+            .unwrap();
+        for i in 0..257 {
+            let key = i.to_string();
+            insert(&state, &key, if i < 12 { 0 } else { 1 + i % 3 });
+            for _ in 0..i % 7 {
+                state.record_read(&key, true);
+            }
+        }
+        for policy in [
+            CapacityPolicy::Fifo,
+            CapacityPolicy::Lru,
+            CapacityPolicy::Lfu,
+        ] {
+            let all = state.candidates(policy, None);
+            for (count, weight) in [(0, 0), (1, 0), (0, 1), (2, 5), (17, 4), (0, 64), (15, 200)] {
+                let selected = state.eviction_candidates(policy, count, weight);
+                let mut remaining = weight;
+                let mut needed = 0;
+                while needed < count || remaining != 0 {
+                    remaining = remaining.saturating_sub(all[needed].weight as u128);
+                    needed += 1;
+                }
+                assert!(selected.len() >= needed);
+                assert!(selected.iter().zip(&all).all(|(a, b)| a.key == b.key));
+                if weight == 64 {
+                    assert!(selected.capacity() <= 128);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn minimum_candidate_matches_full_policy_order_after_accesses_and_replacements() {
         let state = state(CapacityPolicy::Lru);
         assert!(state.minimum_candidate(CapacityPolicy::Lru).is_none());
@@ -1058,7 +1274,7 @@ mod tests {
             CapacityPolicy::Fifo,
         ] {
             let minimum = state.minimum_candidate(policy).unwrap();
-            let full = state.candidates(policy);
+            let full = state.candidates(policy, None);
             assert_eq!(minimum.key, full[0].key);
             assert_eq!(minimum.rank(policy), full[0].rank(policy));
             assert!(state.validate(&minimum));
@@ -1085,8 +1301,8 @@ mod tests {
             CapacityPolicy::Lfu,
             CapacityPolicy::Fifo,
         ] {
-            let local = state.candidates_for_keys(policy, keys.iter());
-            let full = state.candidates(policy);
+            let local = state.candidates_for_keys(policy, keys.iter(), keys.len());
+            let full = state.candidates(policy, None);
             let expected: Vec<_> = full
                 .iter()
                 .filter(|candidate| keys.contains(candidate.key.as_ref()))
@@ -1101,14 +1317,14 @@ mod tests {
             );
             assert!(local.iter().all(|candidate| state.validate(candidate)));
         }
-        let candidates = state.candidates_for_keys(CapacityPolicy::Lru, keys.iter());
+        let candidates = state.candidates_for_keys(CapacityPolicy::Lru, keys.iter(), keys.len());
         let first = &candidates[0];
         state.record_read(first.key.as_str(), true);
         assert!(!state.validate(first));
         state.mark_dirty();
         assert!(
             state
-                .candidates_for_keys(CapacityPolicy::Lru, keys.iter())
+                .candidates_for_keys(CapacityPolicy::Lru, keys.iter(), keys.len())
                 .is_empty()
         );
     }
@@ -1117,23 +1333,23 @@ mod tests {
     fn read_replace_remove_reinsert_and_repair_reject_stale_candidates() {
         let state = state(CapacityPolicy::Lru);
         insert(&state, "a", 0);
-        let first = state.candidates(CapacityPolicy::Lru).remove(0);
+        let first = state.candidates(CapacityPolicy::Lru, None).remove(0);
         assert!(state.validate(&first));
         state.record_read("a", true);
         assert!(!state.validate(&first));
-        let touched = state.candidates(CapacityPolicy::Lru).remove(0);
+        let touched = state.candidates(CapacityPolicy::Lru, None).remove(0);
         insert(&state, "a", 0);
         assert!(!state.validate(&touched));
-        let replaced = state.candidates(CapacityPolicy::Lru).remove(0);
+        let replaced = state.candidates(CapacityPolicy::Lru, None).remove(0);
         state.record_remove("a");
         insert(&state, "a", 0);
         assert!(!state.validate(&replaced));
-        let before_repair = state.candidates(CapacityPolicy::Lru).remove(0);
+        let before_repair = state.candidates(CapacityPolicy::Lru, None).remove(0);
         state.mark_dirty();
-        assert!(state.candidates(CapacityPolicy::Lru).is_empty());
+        assert!(state.candidates(CapacityPolicy::Lru, None).is_empty());
         repair(&state, vec![("a".to_owned(), 0)]);
         assert!(!state.validate(&before_repair));
-        assert!(state.validate(&state.candidates(CapacityPolicy::Lru).remove(0)));
+        assert!(state.validate(&state.candidates(CapacityPolicy::Lru, None).remove(0)));
     }
 
     #[test]
@@ -1193,10 +1409,10 @@ mod tests {
         insert(&state, "a", usize::MAX);
         insert(&state, "b", usize::MAX);
         assert_eq!(state.total_weight(), usize::MAX);
-        assert!(state.over_memory_budget());
+        assert_eq!(state.excess_weight(), usize::MAX as u128);
         assert!(state.runtime_stats().weight_overflow);
         state.record_remove("a");
-        assert!(!state.over_memory_budget());
+        assert_eq!(state.excess_weight(), 0);
         assert!(!state.runtime_stats().weight_overflow);
     }
 
@@ -1237,7 +1453,7 @@ mod tests {
     fn callback_panic_isolated_after_real_eviction_metrics_and_time() {
         let state = state(CapacityPolicy::Lru);
         insert(&state, "a", 0);
-        let candidate = state.candidates(CapacityPolicy::Lru).remove(0);
+        let candidate = state.candidates(CapacityPolicy::Lru, None).remove(0);
         state.record_eviction(&candidate);
         state.set_callback(|_, _| panic!("callback"));
         state.dispatch_callbacks(vec![("a".to_owned(), 0)]);

@@ -41,41 +41,149 @@ pub(crate) fn std_write_guard<'a, T>(
 /// does not keep a queued cold-shard initializer waiting for every key.
 pub(crate) const MIGRATION_READ_CHUNK: usize = 64;
 
-/// Group already materialized inputs under pinned routing, preserving order
-/// within each shard. Sparse requests must not allocate a whole directory.
+/// Small or sparse batches share the input allocation. For dense batches
+/// sequential bucket writes avoid a permutation of the entire payload.
+pub(crate) enum WriteGroup<T> {
+    Tail(usize),
+    Bucket(Vec<T>),
+}
+
+impl<T> WriteGroup<T> {
+    pub(crate) fn drain<'a>(&'a mut self, input: &'a mut Vec<T>) -> std::vec::Drain<'a, T> {
+        match self {
+            Self::Tail(size) => input.drain(input.len() - *size..),
+            Self::Bucket(items) => items.drain(..),
+        }
+    }
+}
+
 #[inline]
-pub(crate) fn group_by_shard<T>(
-    items: impl ExactSizeIterator<Item = T>,
+pub(crate) fn group_by_shard<T, F: Fn(&T) -> u64>(
+    items: &mut Vec<T>,
     count: usize,
-    hash: impl Fn(&T) -> u64,
-) -> impl Iterator<Item = (usize, Vec<T>)> {
-    let mut dense = Vec::new();
-    let mut sparse = HashMap::with_hasher(FxBuildHasher);
-    let index = |item: &T| (hash(item) % count as u64) as usize;
-    if items.len() >= count {
-        dense.resize_with(count, Vec::new);
-        let average = items.len() / count;
-        for item in items {
-            let bucket = &mut dense[index(&item)];
+    hash: F,
+) -> impl Iterator<Item = (usize, WriteGroup<T>)> + use<T, F> {
+    let route = |item: &T| (hash(item) % count as u64) as usize;
+    let len = items.len();
+    // A hot batch may use only one slot in a large directory. Probe until
+    // the first different slot, then reuse that prefix without hashing twice.
+    let mut routes = items.iter().map(&route);
+    let first = routes.next();
+    let split = routes.find(|&slot| Some(slot) != first);
+    let mut prefix = std::iter::repeat_n(first, len - routes.len() - usize::from(split.is_some()))
+        .flatten()
+        .chain(split);
+    let mut index = |item: &T| prefix.next().unwrap_or_else(|| route(item));
+    let mut groups = Vec::new();
+    let mut direct = None;
+    let mut buckets = Vec::new();
+    if split.is_none() {
+        direct = first.map(|slot| (slot, WriteGroup::Tail(len)));
+    } else if len / count >= 8 {
+        // Amortize the bucket allocation when the input averages at least
+        // eight items per slot. Skewed inputs only allocate for touched slots.
+        buckets.resize_with(count, Vec::new);
+        for item in std::mem::take(items) {
+            let bucket = &mut buckets[index(&item)];
             if bucket.is_empty() {
-                bucket.reserve_exact(average);
+                bucket.reserve_exact(len / count);
             }
             bucket.push(item);
         }
     } else {
-        sparse.reserve(items.len());
-        for item in items {
-            sparse
-                .entry(index(&item))
-                .or_insert_with(Vec::new)
-                .push(item);
+        // Each tuple holds the shard, group length and next output position.
+        let mut destinations = Vec::with_capacity(len);
+        if len >= count {
+            groups.extend((0..count).map(|shard| (shard, 0, 0)));
+            for item in items.iter() {
+                let shard = index(item);
+                groups[shard].1 += 1;
+                destinations.push(shard);
+            }
+        } else {
+            groups.reserve(len);
+            let mut sparse = HashMap::with_capacity_and_hasher(len, FxBuildHasher);
+            for item in items.iter() {
+                let shard = index(item);
+                let group = *sparse.entry(shard).or_insert_with(|| {
+                    groups.push((shard, 0, 0));
+                    groups.len() - 1
+                });
+                groups[group].1 += 1;
+                destinations.push(group);
+            }
+        }
+        let mut end = len;
+        for (_, size, start) in &mut groups {
+            end -= *size;
+            *start = end;
+        }
+        // Assign unique destinations in input order so duplicate keys retain
+        // last-write-wins semantics. Each swap fixes one destination.
+        for group in &mut destinations {
+            let start = &mut groups[*group].2;
+            *group = *start;
+            *start += 1;
+        }
+        for i in 0..len {
+            while destinations[i] != i {
+                let j = destinations[i];
+                items.swap(i, j);
+                destinations.swap(i, j);
+            }
         }
     }
+    direct
+        .into_iter()
+        .chain(
+            groups.into_iter().filter_map(|(index, size, _)| {
+                (size != 0).then_some((index, WriteGroup::Tail(size)))
+            }),
+        )
+        .chain(
+            buckets.into_iter().enumerate().filter_map(|(i, items)| {
+                (!items.is_empty()).then_some((i, WriteGroup::Bucket(items)))
+            }),
+        )
+}
+
+/// Group borrowed inputs without allocating a separate Vec for each shard.
+/// Prepending positions in reverse preserves input order within a shard (also
+/// the order of lifecycle reads). The slice length is the end-of-list marker.
+pub(crate) fn read_groups<K: Hash, S: BuildHasher>(
+    keys: &[K],
+    count: usize,
+    hasher: &S,
+    next: &mut [usize],
+) -> impl Iterator<Item = (usize, impl Iterator<Item = usize>)> {
+    let end = keys.len();
+    let mut dense = Vec::new();
+    let mut sparse = HashMap::with_hasher(FxBuildHasher);
+    if end >= count {
+        dense.resize(count, end);
+    } else {
+        sparse.reserve(end);
+    }
+    for (position, key) in keys.iter().enumerate().rev() {
+        let index = (hasher.hash_one(key) % count as u64) as usize;
+        let head = if dense.is_empty() {
+            sparse.entry(index).or_insert(end)
+        } else {
+            &mut dense[index]
+        };
+        next[position] = std::mem::replace(head, position);
+    }
+    let next = &*next;
     dense
         .into_iter()
         .enumerate()
-        .filter(|(_, items)| !items.is_empty())
+        .filter(move |&(_, head)| head != end)
         .chain(sparse)
+        .map(move |(index, head)| {
+            let positions =
+                std::iter::successors(Some(head), move |&i| (next[i] != end).then_some(next[i]));
+            (index, positions)
+        })
 }
 
 /// Lock each touched shard exactly once, in directory order.
@@ -130,4 +238,42 @@ pub(crate) fn strict_shard_count(
 pub(crate) fn capped_shard_count(shard_count: usize, max_shards: usize) -> usize {
     let requested = normalized_shard_count(shard_count);
     requested.min(max_shards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_writes_route_once_and_reuse_the_buffer_for_single_slot_runs() {
+        for count in [1, 3, 64, 4096] {
+            for split in [1, 2, 63, 127, 128] {
+                let mut input: Vec<_> = (0..128).map(|i| (usize::from(i == split), i)).collect();
+                let source = input.as_ptr();
+                let calls = std::cell::Cell::new(0);
+                let groups = group_by_shard(&mut input, count, |&(slot, i)| {
+                    assert_eq!(i, calls.get());
+                    calls.set(i + 1);
+                    slot as u64
+                });
+                assert_eq!(calls.get(), 128);
+                if split == 128 || count == 1 {
+                    assert_eq!(input.as_ptr(), source);
+                    assert_eq!(input.len(), 128);
+                }
+                let mut seen = Vec::new();
+                for (shard, mut group) in groups {
+                    let mut previous = None;
+                    for (slot, i) in group.drain(&mut input) {
+                        assert_eq!(shard, slot % count);
+                        assert!(previous.is_none_or(|last| i > last));
+                        previous = Some(i);
+                        seen.push(i);
+                    }
+                }
+                seen.sort_unstable();
+                assert!(seen.into_iter().eq(0..128));
+            }
+        }
+    }
 }

@@ -416,7 +416,7 @@ mod asynchronous {
 
             #[cfg(feature = "advanced")]
             if committed {
-                let mut stale = Box::pin(map.snapshot_at_version(version));
+                let mut stale = std::pin::pin!(map.snapshot_at_version(version));
                 assert!(
                     matches!(poll_once(stale.as_mut()), Poll::Ready(None)),
                     "the completed bucket must invalidate its snapshot before the next lock"
@@ -732,5 +732,52 @@ async fn migration_batch_reads_mix_cold_active_and_drained_source_slots() {
         assert_eq!(stats.total_gets as usize, keys.len());
         assert_eq!(stats.hits as usize, expected.iter().flatten().count());
         assert_eq!(stats.misses + stats.hits, stats.total_gets);
+    }
+}
+
+#[test]
+fn single_shard_reads_skip_routing_but_keep_migration_fallback() {
+    let map = ShardedHashMap::with_shards_and_hasher(1, Identity::default());
+    assert!(map.batch_get(&[]).is_empty());
+    assert_eq!(map.batch_get(&[3, 4]), [None, None]);
+    assert_eq!(map.initialized_shards(), 0);
+    map.batch_insert([(3_u64, 30), (7, 70)]);
+    let keys = [3, 7, 3, 9];
+    let expected = [Some(30), Some(70), Some(30), None];
+    assert_eq!(map.batch_get(&keys), expected);
+    map.start_rebalance_online(7).unwrap();
+    map.advance_rebalance(1);
+    map.start_rebalance_online(1).unwrap();
+    assert_eq!(map.batch_get(&[7]), [Some(70)]);
+    assert_eq!(map.batch_get(&keys), expected);
+    assert_eq!(map.initialized_shards(), 0);
+    #[cfg(feature = "lifecycle")]
+    {
+        let metrics = map.metrics_snapshot();
+        assert_eq!((metrics.hits, metrics.misses), (7, 4));
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_single_shard_reads_skip_routing_but_keep_migration_fallback() {
+    let map = starshard::AsyncShardedHashMap::with_shards_and_hasher(1, Identity::default());
+    assert!(map.batch_get(&[]).await.is_empty());
+    assert_eq!(map.batch_get(&[3, 4]).await, [None, None]);
+    assert_eq!(map.initialized_shards().await, 0);
+    map.batch_insert([(3_u64, 30), (7, 70)]).await;
+    let keys = [3, 7, 3, 9];
+    let expected = [Some(30), Some(70), Some(30), None];
+    assert_eq!(map.batch_get(&keys).await, expected);
+    map.start_rebalance_online(7).await.unwrap();
+    map.advance_rebalance(1).await;
+    map.start_rebalance_online(1).await.unwrap();
+    assert_eq!(map.batch_get(&[7]).await, [Some(70)]);
+    assert_eq!(map.batch_get(&keys).await, expected);
+    assert_eq!(map.initialized_shards().await, 0);
+    #[cfg(feature = "lifecycle")]
+    {
+        let metrics = map.metrics_snapshot();
+        assert_eq!((metrics.hits, metrics.misses), (7, 4));
     }
 }

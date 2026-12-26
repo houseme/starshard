@@ -1,6 +1,6 @@
 //! Bounded migration and supervised Tokio execution.
 use super::*;
-use crate::rebalance::{BatchTimer, MigrationBatch, WorkerControl, WorkerLease, elapsed_ns};
+use crate::rebalance::{BatchTimer, MigrationBatch, WorkerControl, WorkerLease};
 use std::time::Instant;
 
 impl<K, V, S> AsyncShardedHashMap<K, V, S>
@@ -19,7 +19,7 @@ where
     }
     /// Pause after any currently publishing batch commits.
     pub async fn pause_rebalance(&self) -> bool {
-        let _routing = self.routing_lock.write().await;
+        let _routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
         self.rebalance_tracker.pause(true)
     }
     /// Resume a paused manual or supervised migration.
@@ -33,12 +33,30 @@ where
     ) -> Result<(), ShardCountError> {
         let target = strict_shard_count(new_shard_count, MAX_SHARDS)?;
         let _rebalance = self.rebalance_lock.lock().await;
-        let _routing = self.routing_lock.write().await;
+        let _routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
         if self.rebalance_tracker.is_migrating() || target == self.shard_count() {
             return Ok(());
         }
-        let mut active = self.shards.write().await;
-        let mut previous = self.previous_shards.write().await;
+        let current = self.begin_online(target).await;
+        drop(_routing);
+        drop(_rebalance);
+        tracing::info!(
+            from_shards = current,
+            to_shards = target,
+            "async rebalance started"
+        );
+        Ok(())
+    }
+
+    // Caller owns routing exclusively and has ruled out an active migration.
+    async fn begin_online(&self, target: usize) -> usize {
+        let mut active = async_guard!(self, LockTarget::Directory, Write, self.shards.write());
+        let mut previous = async_guard!(
+            self,
+            LockTarget::PreviousDirectory,
+            Write,
+            self.previous_shards.write()
+        );
         let current = active.len();
         *previous = Some(std::mem::replace(&mut *active, vec![None; target]));
         self.previous_shard_count.store(current, Ordering::Relaxed);
@@ -50,13 +68,9 @@ where
             target,
             self.total_len.load(Ordering::Relaxed),
         );
-        tracing::info!(
-            from_shards = current,
-            to_shards = target,
-            "async rebalance started"
-        );
-        Ok(())
+        current
     }
+
     /// Complete up to `max_shards` source slots, preserving the original contract.
     pub async fn advance_rebalance(&self, max_shards: usize) -> usize {
         self.advance_rebalance_inner(max_shards, usize::MAX, 0, None, None)
@@ -88,55 +102,84 @@ where
     ) -> RebalanceBatchReport {
         let mut batch = MigrationBatch::new();
         let mut retired_sources = Vec::new();
+        // Dropping the full source directory still walks every empty slot.
+        // Retire its allocation outside the routing critical section.
+        let _retired_directory;
         let _rebalance = self.rebalance_lock.lock().await;
-        let _routing = self.routing_lock.write().await;
+        let _routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
         let telemetry = self.rebalance_tracker.telemetry();
-        let mut report = RebalanceBatchReport::default();
         if expected.is_some_and(|generation| generation != telemetry.generation)
             || telemetry.paused
             || control.is_some_and(WorkerControl::cancelled)
             || max_shards == 0
         {
-            return report;
+            return RebalanceBatchReport::default();
         }
-        if !self.rebalance_tracker.is_migrating() {
-            report.complete = true;
-            return report;
+        if self.previous_shard_count.load(Ordering::Relaxed) == 0 {
+            return RebalanceBatchReport {
+                complete: true,
+                ..Default::default()
+            };
         }
-        let timer = BatchTimer::new(&self.rebalance_tracker, telemetry.generation, pause_ns);
+        let mut report = RebalanceBatchReport::default();
+        let timer = BatchTimer::new(
+            &self.rebalance_tracker,
+            telemetry.generation,
+            pause_ns,
+            &mut report,
+        );
         // Routing is exclusive for the batch. The directory and source
         // cursor cannot change except through the commits below.
-        let mut active = self.shards.write().await;
-        let mut previous = self.previous_shards.write().await;
+        let mut active = async_guard!(self, LockTarget::Directory, Write, self.shards.write());
+        let mut previous = async_guard!(
+            self,
+            LockTarget::PreviousDirectory,
+            Write,
+            self.previous_shards.write()
+        );
         let reserve = telemetry
             .initial_entries
             .div_ceil(telemetry.to_shards)
             .max(1);
-        while report.completed_shards < max_shards && report.moved_entries < max_entries {
+        while timer.report.completed_shards < max_shards && timer.report.moved_entries < max_entries
+        {
             if control.is_some_and(WorkerControl::cancelled) {
                 break;
             }
-            let index = telemetry.completed_shards + report.completed_shards;
+            let index = telemetry.completed_shards + timer.report.completed_shards;
             let slot = &mut previous.as_mut().expect("migration has a source directory")[index];
             if batch.pending.is_empty()
                 && let Some(source) = slot.as_ref()
             {
-                let source = source.read().await;
-                batch.prepare(&source, max_entries - report.moved_entries, &timer);
+                let source =
+                    async_guard!(self, LockTarget::PreviousShard(index), Read, source.read());
+                if !batch.prepare(
+                    &source,
+                    max_entries - timer.report.moved_entries,
+                    &timer,
+                    control,
+                ) {
+                    break;
+                }
             }
             let empty = if let (Some(source), Some(key)) = (slot.as_ref(), batch.pending.last()) {
-                let target = active[self.shard_index(self.hasher.hash_one(key))]
-                    .get_or_insert_with(|| {
-                        Arc::new(TokioRwLock::new(ShardData::new(
-                            HashMap::with_hasher(self.hasher.clone()),
-                            self.snapshot_mode,
-                        )))
-                    });
-                let mut target = target.write().await;
-                let mut source = source.write().await;
+                let destination = self.shard_index(self.hasher.hash_one(key));
+                let target = active[destination].get_or_insert_with(|| {
+                    Arc::new(TokioRwLock::new(ShardData::new(
+                        HashMap::with_hasher(self.hasher.clone()),
+                        self.snapshot_mode,
+                    )))
+                });
+                let mut target =
+                    async_guard!(self, LockTarget::Shard(destination), Write, target.write());
+                let mut source = async_guard!(
+                    self,
+                    LockTarget::PreviousShard(index),
+                    Write,
+                    source.write()
+                );
                 batch.move_one(&mut target, &mut source, reserve);
-                self.rebalance_tracker.moved();
-                report.moved_entries += 1;
+                timer.report.moved_entries += 1;
                 source.is_empty()
             } else {
                 true
@@ -145,23 +188,26 @@ where
                 if let Some(source) = slot.take() {
                     retired_sources.push(source);
                 }
-                self.rebalance_tracker.step();
-                report.completed_shards += 1;
+                timer.report.completed_shards += 1;
                 if index + 1 == telemetry.total_shards {
-                    *previous = None;
+                    _retired_directory = previous.take();
                     self.previous_shard_count.store(0, Ordering::Relaxed);
-                    self.rebalance_tracker.finish();
-                    report.complete = true;
+                    timer.report.complete = true;
                     break;
                 }
             }
-            if (!empty && batch.pending.is_empty()) || timer.expired() {
-                report.budget_exhausted = true;
+            if timer.expired() {
+                timer.report.budget_exhausted = true;
                 break;
             }
         }
-        report.elapsed_ns = elapsed_ns(timer.started);
-        report.budget_exhausted |= !report.complete && report.moved_entries >= max_entries;
+        drop(previous);
+        drop(active);
+        timer.report.budget_exhausted |=
+            !timer.report.complete && timer.report.moved_entries >= max_entries;
+        drop(timer);
+        drop(_routing);
+        drop(_rebalance);
         tracing::debug!(
             generation = telemetry.generation,
             moved_entries = report.moved_entries,
@@ -170,11 +216,6 @@ where
             budget_exhausted = report.budget_exhausted,
             "async rebalance batch committed"
         );
-        drop(previous);
-        drop(active);
-        drop(timer);
-        drop(_routing);
-        drop(_rebalance);
         drop(retired_sources);
         drop(batch);
         report
@@ -189,6 +230,22 @@ where
     where
         S: 'static,
     {
+        self.spawn_rebalance_if_idle(target, options, None)
+            .await
+            .map(|worker| worker.expect("unconditional worker reservation cannot be skipped"))
+    }
+
+    // Policy recommendations may become stale while waiting for routing.
+    // Only unconditional manual requests may attach to an existing migration.
+    pub(crate) async fn spawn_rebalance_if_idle(
+        &self,
+        target: usize,
+        options: RebalanceOptions,
+        expected: Option<u64>,
+    ) -> Result<Option<AsyncRebalanceHandle>, RebalanceError>
+    where
+        S: 'static,
+    {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| RebalanceError::RuntimeUnavailable)?;
         let target = strict_shard_count(target, MAX_SHARDS)?;
@@ -198,7 +255,15 @@ where
         // concurrent manual rebalance cannot change the target between them.
         let (telemetry, already_complete, from_shards) = {
             let _rebalance = self.rebalance_lock.lock().await;
-            let _routing = self.routing_lock.write().await;
+            let _routing =
+                async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
+            if let Some(generation) = expected
+                && (self.rebalance_tracker.telemetry().generation != generation
+                    || self.rebalance_tracker.is_migrating()
+                    || self.rebalance_tracker.has_worker())
+            {
+                return Ok(None);
+            }
             if self.rebalance_tracker.has_worker() {
                 return Err(RebalanceError::WorkerAlreadyRunning);
             }
@@ -212,18 +277,7 @@ where
             }
             let already_complete = !migrating && current == target;
             if !migrating && !already_complete {
-                let mut active = self.shards.write().await;
-                let mut previous = self.previous_shards.write().await;
-                *previous = Some(std::mem::replace(&mut *active, vec![None; target]));
-                self.previous_shard_count.store(current, Ordering::Relaxed);
-                self.shard_count.store(target, Ordering::Relaxed);
-                #[cfg(feature = "lifecycle")]
-                self.lifecycle.mark_pending();
-                self.rebalance_tracker.begin_with_counts(
-                    current,
-                    target,
-                    self.total_len.load(Ordering::Relaxed),
-                );
+                self.begin_online(target).await;
             }
             let telemetry = self.rebalance_tracker.telemetry();
             if !self.rebalance_tracker.claim_worker(telemetry.generation) {
@@ -293,11 +347,11 @@ where
                 },
             }
         });
-        Ok(AsyncRebalanceHandle {
+        Ok(Some(AsyncRebalanceHandle {
             control,
             tracker,
             worker: Some(worker),
-        })
+        }))
     }
 
     /// Complete migration before returning. `background = false` stages a full
@@ -317,25 +371,15 @@ where
             loop {
                 let complete = {
                     let _rebalance = self.rebalance_lock.lock().await;
-                    let _routing = self.routing_lock.write().await;
+                    let _routing =
+                        async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
                     let current = self.shard_count();
                     if self.rebalance_tracker.is_migrating() {
                         false
                     } else if current == target {
                         true
                     } else {
-                        let mut active = self.shards.write().await;
-                        let mut previous = self.previous_shards.write().await;
-                        *previous = Some(std::mem::replace(&mut *active, vec![None; target]));
-                        self.previous_shard_count.store(current, Ordering::Relaxed);
-                        self.shard_count.store(target, Ordering::Relaxed);
-                        #[cfg(feature = "lifecycle")]
-                        self.lifecycle.mark_pending();
-                        self.rebalance_tracker.begin_with_counts(
-                            current,
-                            target,
-                            self.total_len.load(Ordering::Relaxed),
-                        );
+                        self.begin_online(target).await;
                         false
                     }
                 };
@@ -357,7 +401,7 @@ where
             });
         }
         let _rebalance = self.rebalance_lock.lock().await;
-        let _routing = self.routing_lock.write().await;
+        let _routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
         let current = self.shard_count();
         if target == current && !self.rebalance_tracker.is_migrating() {
             return Ok(RebalanceReport {
@@ -368,8 +412,13 @@ where
             });
         }
         let started = Instant::now();
-        let mut active = self.shards.write().await;
-        let mut previous = self.previous_shards.write().await;
+        let mut active = async_guard!(self, LockTarget::Directory, Write, self.shards.write());
+        let mut previous = async_guard!(
+            self,
+            LockTarget::PreviousDirectory,
+            Write,
+            self.previous_shards.write()
+        );
         let mut guards = Vec::new();
         if let Some(slots) = previous.as_ref() {
             for shard in slots.iter().flatten() {

@@ -114,8 +114,7 @@ where
         self.map.remove(key)
     }
 
-    /// Detach the stored pair so eviction callbacks and destructors run after unlock.
-    #[cfg(all(feature = "lifecycle", feature = "async"))]
+    /// Detach the stored pair, preserving the key even for an equivalent lookup.
     #[inline]
     pub(crate) fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
     where

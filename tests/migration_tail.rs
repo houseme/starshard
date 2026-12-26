@@ -1,0 +1,176 @@
+use starshard::{RebalanceOptions, ShardedHashMap, SnapshotMode};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Key(usize, Arc<dyn Fn() + Send + Sync>);
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Key {}
+impl Clone for Key {
+    fn clone(&self) -> Self {
+        (self.1)();
+        Self(self.0, self.1.clone())
+    }
+}
+
+#[test]
+fn timed_preparation_commits_a_window_before_cloning_the_next() {
+    let clones = AtomicUsize::new(0);
+    let on_clone = Arc::new(move || {
+        let count = clones.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(count, 128, "injected second-window failure");
+    });
+    let map = ShardedHashMap::new(1);
+    let key = |i| Key(i, on_clone.clone());
+    map.batch_insert((0..256).map(|i| (key(i), i)));
+    map.start_rebalance_online(2).unwrap();
+    let options = RebalanceOptions {
+        batch_size: 256,
+        max_pause_ns: u64::MAX,
+        ..Default::default()
+    };
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        map.advance_rebalance_with_options(&options)
+    }));
+    assert!(failure.is_err());
+    let progress = map.rebalance_telemetry();
+    assert_eq!(progress.batches, 1);
+    assert_eq!(progress.moved_entries, 128);
+    assert_eq!(progress.completed_shards, 0);
+    assert_eq!(map.len(), 256);
+    assert!(map.advance_rebalance_with_options(&options).complete);
+    let progress = map.rebalance_telemetry();
+    assert_eq!(progress.moved_entries, 256);
+    assert_eq!(progress.completed_shards, 1);
+    for i in 0..256 {
+        assert_eq!(map.get(&key(i)), Some(i));
+    }
+}
+
+#[test]
+fn budgeted_shrink_preserves_retained_views_and_publishes_exact_totals() {
+    let map = ShardedHashMap::with_snapshot_mode(127, SnapshotMode::Cow);
+    map.batch_insert((0..1024).map(|i| (i, i)));
+    let views: Vec<_> = (0..8)
+        .map(|i| {
+            let view = map.snapshot_view();
+            assert_eq!(map.insert(i, i + 1), Some(i));
+            view
+        })
+        .collect();
+    let options = RebalanceOptions {
+        batch_size: 73,
+        max_pause_ns: u64::MAX,
+        ..Default::default()
+    };
+    map.start_rebalance_online(1).unwrap();
+    let mut moved = 0;
+    let mut slots = 0;
+    for batches in 1..=1024 {
+        let report = map.advance_rebalance_with_options(&options);
+        moved += report.moved_entries;
+        slots += report.completed_shards;
+        let telemetry = map.rebalance_telemetry();
+        assert_eq!(telemetry.moved_entries, moved);
+        assert_eq!(telemetry.completed_shards, slots);
+        assert_eq!(telemetry.batches, batches);
+        assert_eq!(telemetry.complete, report.complete);
+        assert_eq!(telemetry.last_pause_ns, report.elapsed_ns);
+        if report.complete {
+            break;
+        }
+        assert_eq!(report.moved_entries, options.batch_size);
+    }
+    assert_eq!((moved, slots), (1024, 127));
+    for (stamp, view) in views.iter().enumerate() {
+        assert_eq!(view.shard_count(), 127);
+        assert_eq!(view.len(), 1024);
+        for (&k, &v) in view.iter() {
+            assert_eq!(v, k + usize::from(k < stamp));
+        }
+    }
+    for k in 0..1024 {
+        assert_eq!(map.get(&k), Some(k + usize::from(k < 8)));
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn cancellation_publishes_partial_progress_before_another_batch_resumes() {
+    let map = starshard::AsyncShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+    map.batch_insert((0..1024).map(|i| (i, i))).await;
+    let held = map.snapshot_view().await;
+    map.start_rebalance_online(7).await.unwrap();
+    let options = RebalanceOptions {
+        batch_size: 1024,
+        max_pause_ns: u64::MAX,
+        ..Default::default()
+    };
+    tokio::task::yield_now().await;
+    {
+        // Exhaust Tokio's cooperative budget while the only source still holds data.
+        let mut batch = std::pin::pin!(map.advance_rebalance_with_options(&options));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(batch.as_mut(), &mut cx).is_pending());
+    }
+    let progress = map.rebalance_telemetry();
+    assert_eq!(progress.batches, 1);
+    assert!((1..1024).contains(&progress.moved_entries));
+    assert_eq!(progress.completed_shards, 0);
+    assert_eq!(map.len().await, 1024);
+    let report = map.advance_rebalance_with_options(&options).await;
+    assert!(report.complete);
+    assert_eq!(report.moved_entries + progress.moved_entries, 1024);
+    let final_state = map.rebalance_telemetry();
+    assert_eq!(final_state.moved_entries, 1024);
+    assert_eq!(final_state.last_pause_ns, report.elapsed_ns);
+    assert_eq!(map.snapshot_view().await.version(), held.version());
+    for (&k, &v) in held.iter() {
+        assert_eq!(map.get(&k).await, Some(v));
+    }
+}
+
+#[test]
+fn worker_cancellation_during_key_preparation_stops_before_commit() {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let clones = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Barrier::new(2));
+    let (entered, ready) = mpsc::channel();
+    let gate: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let release = release.clone();
+        let clones = clones.clone();
+        move || {
+            if clones.fetch_add(1, Ordering::Relaxed) == 0 {
+                entered.send(()).unwrap();
+                release.wait();
+            }
+        }
+    });
+    let map = ShardedHashMap::new(1);
+    map.batch_insert((0..1024).map(|n| (Key(n, gate.clone()), n)));
+    let worker = map.spawn_rebalance(4, RebalanceOptions::default()).unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.cancel();
+    release.wait();
+    let result = worker.join().unwrap();
+    assert_eq!(clones.load(Ordering::Relaxed), 1);
+    assert!(!result.completed);
+    assert_eq!(result.report.moved_entries, 0);
+    assert_eq!(map.rebalance_telemetry().completed_shards, 0);
+    assert_eq!(map.advance_rebalance(1), 1);
+    for n in 0..1024 {
+        assert_eq!(map.get(&Key(n, gate.clone())), Some(n));
+    }
+}

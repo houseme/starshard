@@ -63,6 +63,27 @@ fn bounded_batches_pause_resume_and_preserve_legacy_shard_counts() {
 }
 
 #[test]
+fn sparse_migration_advances_empty_slots_without_allocating_target_data() {
+    let slots = starshard::MAX_SHARDS;
+    let map = map(slots);
+    let last = (slots - 1) as u64;
+    map.insert(last, 1);
+    map.start_rebalance_online(3).unwrap();
+    assert_eq!(map.advance_rebalance(slots - 1), slots - 1);
+    assert_eq!(map.initialized_shards(), 0);
+    assert_eq!(map.get(&last), Some(1));
+    assert!(map.pause_rebalance());
+    assert_eq!(map.advance_rebalance(1), 0);
+    assert!(map.resume_rebalance());
+    let report = map.advance_rebalance_with_options(&options(1, 0));
+    assert!(report.complete);
+    assert_eq!((report.moved_entries, report.completed_shards), (1, 1));
+    assert_eq!(map.rebalance_telemetry().completed_shards, slots);
+    assert_eq!(map.initialized_shards(), 1);
+    assert_eq!(map.get(&last), Some(1));
+}
+
+#[test]
 fn cooperative_budget_reports_unavoidable_overrun_and_progress() {
     let map = map(1);
     map.batch_insert((0..32).map(|key| (key, key)));
@@ -313,7 +334,7 @@ mod asynchronous {
     #[test]
     fn missing_runtime_returns_typed_error_without_starting_migration() {
         let map = map(1);
-        let mut spawn = Box::pin(map.spawn_rebalance(2, options(1, 0)));
+        let mut spawn = std::pin::pin!(map.spawn_rebalance(2, options(1, 0)));
         assert!(matches!(
             poll_once(spawn.as_mut()),
             std::task::Poll::Ready(Err(RebalanceError::RuntimeUnavailable))

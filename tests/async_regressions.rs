@@ -522,7 +522,7 @@ async fn utilization_does_not_wait_for_a_shard_writer() {
     map.remove(&0).await;
     let held = HeldShard::acquire(map.clone(), 1).await;
     tokio::task::yield_now().await;
-    let mut utilization = Box::pin(map.shard_utilization());
+    let mut utilization = std::pin::pin!(map.shard_utilization());
     assert_eq!(
         poll_once(utilization.as_mut()),
         std::task::Poll::Ready(50.0)
@@ -534,4 +534,29 @@ async fn utilization_does_not_wait_for_a_shard_writer() {
     assert_eq!(map.shard_utilization().await, stats.utilization_percent());
     map.start_rebalance_online(7).await.unwrap();
     assert_eq!(map.shard_utilization().await, 0.0);
+}
+
+#[tokio::test]
+async fn cancelling_a_blocked_batch_read_releases_routing_and_earlier_shards() {
+    let map = map(2);
+    map.batch_insert([(0, 10), (1, 20)]).await;
+    let held = HeldShard::acquire(map.clone(), 1).await;
+    let mut read = Box::pin(map.batch_get(&[0, 1, 0, 2]));
+    tokio::task::yield_now().await;
+    assert!(poll_once(read.as_mut()).is_pending());
+    // Dense groups visit shard zero first and release it before waiting on one.
+    let mut write = std::pin::pin!(map.insert(0, 11));
+    assert_eq!(poll_once(write.as_mut()), std::task::Poll::Ready(Some(10)));
+    drop(read);
+    drop(held);
+    tokio::task::yield_now().await;
+    let mut resize = std::pin::pin!(map.start_rebalance_online(7));
+    assert!(matches!(
+        poll_once(resize.as_mut()),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert_eq!(
+        map.batch_get(&[1, 0, 2, 1]).await,
+        [Some(20), Some(11), None, Some(20)]
+    );
 }

@@ -16,6 +16,14 @@ pub(crate) mod mutation;
 pub(crate) mod sync_impl;
 pub(crate) mod types;
 
+// A sparse directory's physical slot must survive filtering for lock profiles.
+fn initialized_slots<T>(slots: &[Option<T>]) -> impl Iterator<Item = (usize, &T)> {
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| slot.as_ref().map(|shard| (index, shard)))
+}
+
 #[cfg(feature = "async")]
 pub(crate) mod async_impl;
 
