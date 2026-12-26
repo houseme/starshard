@@ -368,3 +368,30 @@ async fn tokio_shrink_advice_does_not_wait_for_a_locked_shard() {
     };
     assert_eq!(report.decision, ScaleDecision::Pending);
 }
+
+#[test]
+fn migration_headroom_filters_growth_and_restarts_debounce() {
+    let map = ShardedHashMap::new(4);
+    map.batch_insert((0..128).map(|k| (k, k)));
+    let mut scaler = AutoScaler::new(map.clone(), config()).unwrap();
+    let sample = clock();
+    assert_eq!(
+        scaler.tick(sample(0)).unwrap().decision,
+        ScaleDecision::Pending
+    );
+    scaler.set_copy_bytes_per_entry(16);
+    assert_eq!(
+        scaler.tick(sample(1)).unwrap().decision,
+        ScaleDecision::Pending
+    );
+    assert_eq!(
+        scaler.tick(sample(2)).unwrap().decision,
+        ScaleDecision::Resize { target: 7 }
+    );
+    scaler.set_copy_bytes_per_entry(usize::MAX);
+    assert_eq!(
+        scaler.tick(sample(3)).unwrap().decision,
+        ScaleDecision::MemoryLimit
+    );
+    assert_eq!(map.shard_count(), 4);
+}

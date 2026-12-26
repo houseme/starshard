@@ -37,8 +37,9 @@ pub struct AutoScaleConfig {
     pub consecutive_samples: usize,
     /// Suppress new resizes after observing a completed generation.
     pub cooldown: Duration,
-    /// Optional admission threshold on the supplied memory observation plus
-    /// the new directory. Does not bound allocations during migration.
+    /// Admission threshold for observed memory, the new directory and the
+    /// copy estimate set by [`AutoScaler::set_copy_bytes_per_entry`].
+    /// This does not bound allocations during migration.
     pub memory_limit_bytes: Option<usize>,
     /// Entry and time budgets for the supervised worker.
     pub rebalance: RebalanceOptions,
@@ -129,6 +130,7 @@ pub struct AutoScaler<M> {
     last_resize: Option<Instant>,
     pending_target: usize,
     streak: usize,
+    copy_bytes_per_entry: usize,
 }
 
 impl<M> AutoScaler<M> {
@@ -159,6 +161,7 @@ impl<M> AutoScaler<M> {
             last_resize: None,
             pending_target: 0,
             streak: 0,
+            copy_bytes_per_entry: 0,
         })
     }
 
@@ -168,6 +171,16 @@ impl<M> AutoScaler<M> {
         if self.enabled != enabled {
             self.streak = 0;
             self.enabled = enabled;
+        }
+    }
+
+    /// Reserve estimated per-entry copying headroom in the admission check
+    /// against `memory_limit_bytes`. Zero (default) budgets only the directory.
+    /// This does not allocate memory or enforce a hard RSS ceiling.
+    pub fn set_copy_bytes_per_entry(&mut self, bytes: usize) {
+        if bytes != self.copy_bytes_per_entry {
+            self.copy_bytes_per_entry = bytes;
+            self.streak = 0;
         }
     }
 
@@ -213,10 +226,15 @@ impl<M> AutoScaler<M> {
             return ScaleDecision::Stable;
         };
         let target = target.clamp(cfg.min_shards, cfg.max_shards);
-        if let Some(limit) = cfg.memory_limit_bytes
-            && limit.saturating_sub(sample.memory_bytes) < target * size_of::<usize>()
-        {
-            return ScaleDecision::MemoryLimit;
+        if let Some(limit) = cfg.memory_limit_bytes {
+            let copies = entries.saturating_mul(self.copy_bytes_per_entry);
+            if limit
+                .saturating_sub(sample.memory_bytes)
+                .saturating_sub(copies)
+                < target * size_of::<usize>()
+            {
+                return ScaleDecision::MemoryLimit;
+            }
         }
         if !changed && self.pending_target == target {
             self.streak = previous;
