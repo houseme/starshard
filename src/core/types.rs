@@ -14,6 +14,13 @@ pub(crate) enum ShardData<K, V, S> {
 }
 
 impl<K, V, S> ShardData<K, V, S> {
+    // Include at least one byte of control storage, even for zero-sized pairs.
+    pub(crate) fn check_capacity(entries: usize) -> Result<(), TryReserveError> {
+        std::alloc::Layout::array::<(K, V, u8)>(entries)
+            .map(|_| ())
+            .map_err(|_| TryReserveError::CapacityOverflow)
+    }
+
     pub(crate) fn new(map: HashMap<K, V, S>, mode: SnapshotMode) -> Self {
         if mode == SnapshotMode::Cow {
             Self::Shared(Arc::new(map))
@@ -33,6 +40,43 @@ impl<K, V, S> ShardData<K, V, S> {
             Self::Owned(map) => map,
             Self::Shared(map) => map,
         }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone, S: BuildHasher + Clone> ShardData<K, V, S> {
+    pub(crate) fn empty(hasher: S, mode: SnapshotMode, capacity: usize) -> Self {
+        let mut map = HashMap::with_hasher(hasher);
+        // An unfulfilled sizing hint must not prevent ordinary lazy insertion.
+        let _ = map.try_reserve(capacity);
+        Self::new(map, mode)
+    }
+
+    pub(crate) fn reserve_extra(
+        &mut self,
+        additional: usize,
+        retired: &mut Vec<Self>,
+    ) -> Result<(), TryReserveError> {
+        if additional <= self.capacity() - self.len() {
+            return Ok(());
+        }
+        if self.is_empty() {
+            return self.try_reserve(additional);
+        }
+        // hashbrown can rehash tombstones in place, losing entries if Hash
+        // unwinds. Build a replacement only for tables that need to grow.
+        let mut next = HashMap::with_hasher(self.hasher().clone());
+        next.try_reserve(
+            self.len()
+                .checked_add(additional)
+                .ok_or(TryReserveError::CapacityOverflow)?,
+        )?;
+        next.extend(self.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let replacement = match self {
+            Self::Owned(_) => Self::Owned(next),
+            Self::Shared(_) => Self::Shared(Arc::new(next)),
+        };
+        retired.push(std::mem::replace(self, replacement));
+        Ok(())
     }
 }
 

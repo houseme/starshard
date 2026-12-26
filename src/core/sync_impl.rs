@@ -81,6 +81,21 @@ where
         Self::with_shards_and_hasher(shard_count, FxBuildHasher)
     }
 
+    /// Create a lazy map sized for `capacity` total entries across `shard_count` slots.
+    ///
+    /// As in [`Self::new`], zero slots selects the default. A newly touched
+    /// slot attempts to reserve its rounded-up share. Allocation failure for
+    /// this hint falls back to ordinary growth. Skewed keys may grow sooner.
+    ///
+    /// # Panics
+    /// Panics if the total entry count overflows the supported layout.
+    pub fn with_capacity(capacity: usize, shard_count: usize) -> Self {
+        ShardData::<K, V, FxBuildHasher>::check_capacity(capacity).expect("map capacity overflow");
+        let map = Self::new(shard_count);
+        map.capacity_hint.store(capacity, Ordering::Relaxed);
+        map
+    }
+
     /// Create with default hasher and explicit snapshot mode.
     #[tracing::instrument(level = "trace")]
     pub fn with_snapshot_mode(shard_count: usize, mode: SnapshotMode) -> Self {
@@ -108,6 +123,7 @@ where
             previous_shards: Arc::new(StdRwLock::new(None)),
             hasher,
             shard_count: Arc::new(AtomicUsize::new(count)),
+            capacity_hint: Arc::default(),
             previous_shard_count: Arc::new(AtomicUsize::new(0)),
             total_len: Arc::new(AtomicUsize::new(0)),
             write_epoch: Arc::new(AtomicU64::new(0)),
@@ -231,6 +247,76 @@ where
         self.shard_count.load(Ordering::Relaxed)
     }
 
+    /// Try to reserve `ceil(additional / shard_count)` extra entries per active
+    /// shard. Cold slots remain lazy and remember their share as a hint.
+    /// Previous-generation shards only lose entries, so they never grow here.
+    ///
+    /// Tables that need to grow copy their entries before publication. An
+    /// error or a user panic may leave earlier shards enlarged. Logical
+    /// contents, snapshot versions and eviction metrics are unchanged.
+    ///
+    /// # Errors
+    /// Returns [`TryReserveError`] on arithmetic overflow or a failed table
+    /// allocation. Cloning user data can itself allocate or panic.
+    pub fn try_reserve(&self, additional: usize) -> Result<(), TryReserveError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        // Drop replaced tables after every lock, including on unwind.
+        let mut retired = Vec::new();
+        let _routing = read_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_reserve"
+        );
+        let total = self
+            .total_len
+            .load(Ordering::Relaxed)
+            .checked_add(additional)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        ShardData::<K, V, S>::check_capacity(total)?;
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
+        let share = additional.div_ceil(slots.len());
+        for (_index, shard) in initialized_slots(&slots) {
+            write_lock!(self, LockTarget::Shard(_index), shard, "reserve")
+                .reserve_extra(share, &mut retired)?;
+        }
+        self.capacity_hint.fetch_max(additional, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Clear lazy sizing hints and shrink unshared tables in both generations.
+    /// Shards held by a Cow view are skipped to avoid copying live entries.
+    /// Call again after releasing the view to reclaim their spare capacity.
+    /// Empty initialized slots stay initialized.
+    pub fn shrink_to_fit(&self) {
+        let _routing = read_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_shrink"
+        );
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
+        let previous = read_lock!(
+            self,
+            LockTarget::PreviousDirectory,
+            &self.previous_shards,
+            "previous_shards"
+        );
+        self.capacity_hint.store(0, Ordering::Relaxed);
+        for shard in slots
+            .iter()
+            .flatten()
+            .chain(previous.iter().flatten().flatten())
+        {
+            let mut data = std_write_guard(shard, "shrink");
+            if !data.is_retained() {
+                data.shrink_to_fit();
+            }
+        }
+    }
+
     /// Number of allocated active shard slots.
     pub fn initialized_shards(&self) -> usize {
         self.initialized_shard_counts().0
@@ -256,9 +342,12 @@ where
         let mut slots = write_lock!(self, LockTarget::Directory, &self.shards, "shards_init");
         slots[index]
             .get_or_insert_with(|| {
-                Arc::new(StdRwLock::new(ShardData::new(
-                    HashMap::with_hasher(self.hasher.clone()),
+                Arc::new(StdRwLock::new(ShardData::empty(
+                    self.hasher.clone(),
                     self.snapshot_mode,
+                    self.capacity_hint
+                        .load(Ordering::Relaxed)
+                        .div_ceil(self.shard_count()),
                 )))
             })
             .clone()

@@ -159,6 +159,7 @@ secure.insert("x".into(), 1);
 "#]
 
 use hashbrown::HashMap;
+pub use hashbrown::TryReserveError;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 use rustc_hash::FxBuildHasher;
@@ -265,6 +266,7 @@ where
     previous_shards: Arc<StdRwLock<Option<crate::core::StdShardVec<K, V, S>>>>,
     hasher: S,
     shard_count: Arc<AtomicUsize>,
+    capacity_hint: Arc<AtomicUsize>,
     previous_shard_count: Arc<AtomicUsize>,
     total_len: Arc<AtomicUsize>,
     write_epoch: Arc<AtomicU64>,
@@ -307,6 +309,7 @@ where
     previous_shards: Arc<TokioRwLock<Option<crate::core::AsyncShardVec<K, V, S>>>>,
     hasher: S,
     shard_count: Arc<AtomicUsize>,
+    capacity_hint: Arc<AtomicUsize>,
     previous_shard_count: Arc<AtomicUsize>,
     total_len: Arc<AtomicUsize>,
     write_epoch: Arc<AtomicU64>,

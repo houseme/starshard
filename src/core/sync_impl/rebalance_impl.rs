@@ -151,6 +151,10 @@ where
             .initial_entries
             .div_ceil(telemetry.to_shards)
             .max(1);
+        let hint = self
+            .capacity_hint
+            .load(Ordering::Relaxed)
+            .div_ceil(telemetry.to_shards);
         while timer.report.completed_shards < max_shards && timer.report.moved_entries < max_entries
         {
             if control.is_some_and(WorkerControl::cancelled) {
@@ -179,9 +183,10 @@ where
             let empty = if let (Some(source), Some(key)) = (slot.as_ref(), batch.pending.last()) {
                 let destination = self.shard_index(self.hasher.hash_one(key));
                 let target = active[destination].get_or_insert_with(|| {
-                    Arc::new(StdRwLock::new(ShardData::new(
-                        HashMap::with_hasher(self.hasher.clone()),
+                    Arc::new(StdRwLock::new(ShardData::empty(
+                        self.hasher.clone(),
                         self.snapshot_mode,
+                        hint.max(reserve),
                     )))
                 });
                 let mut target = write_lock!(
