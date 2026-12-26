@@ -106,6 +106,10 @@ jobs:
           toolchain: stable
       - name: Run feature matrix
         run: ./scripts/verify_feature_matrix.sh
+      - name: Check benchmark contracts
+        run: |
+          cargo test --locked --all-features --example cache_policy_bench --example layout_probe --example profile_bench
+          cargo test --locked --manifest-path compare/Cargo.toml --all-features --tests
       - name: Check batch reads during online resizing
         run: |
           cargo run --locked --all-features --example stress_test -- 4 2000 256 17 0 42 64 20

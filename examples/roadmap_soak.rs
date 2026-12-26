@@ -3,6 +3,8 @@
 //! sleep between rounds (milliseconds). Sample process RSS using the logged PID.
 //! Each round rotates through two disjoint key ranges. FIFO makes the exact
 //! survivors and victims predictable even while readers change recency.
+//! A separate profiled LRU cache must retain a repeatedly updated hot key
+//! through one full cache of new scan entries each round.
 
 use rustc_hash::FxBuildHasher;
 use serde_json::{Value, json};
@@ -38,6 +40,7 @@ fn check_view(view: &SnapshotView<usize, usize>, round: usize, stable: bool) {
     let mut seen = [false; 2 * LIMIT];
     for (&key, &stamp) in view.iter() {
         assert_eq!(key, stamp % (2 * LIMIT));
+        assert_eq!(view.get(&key), Some(&stamp));
         assert!(!std::mem::replace(&mut seen[key], true), "duplicate {key}");
         assert!(stamp / LIMIT == round || (!stable && stamp / LIMIT + 1 == round));
     }
@@ -168,7 +171,9 @@ fn sync_round(map: &Map, stats: &mut Stats, round: usize, target: usize) {
     map.enforce_eviction_limits();
     assert_eq!(map.len(), LIMIT);
     check_view(&old, round - 1, true);
-    check_view(&map.snapshot_view(), round, true);
+    let current = map.snapshot_view();
+    check_view(&current, round, true);
+    assert_eq!(old.diff(&current).count(), 2 * LIMIT);
     record(&mut stats.reads, round, reads);
     record(&mut stats.writes, round, writes);
     stats.verify(
@@ -242,7 +247,9 @@ async fn async_round(map: &AsyncMap, stats: &mut Stats, round: usize, target: us
     map.enforce_eviction_limits().await;
     assert_eq!(map.len().await, LIMIT);
     check_view(&old, round - 1, true);
-    check_view(&map.snapshot_view().await, round, true);
+    let current = map.snapshot_view().await;
+    check_view(&current, round, true);
+    assert_eq!(old.diff(&current).count(), 2 * LIMIT);
     record(&mut stats.reads, round, reads);
     record(&mut stats.writes, round, writes);
     stats.verify(
@@ -273,6 +280,20 @@ async fn main() {
     let async_map =
         AsyncMap::try_with_manual_eviction(17, FxBuildHasher, SnapshotMode::Cow, options())
             .unwrap();
+    let cache = AsyncMap::try_with_manual_eviction(
+        4,
+        FxBuildHasher,
+        SnapshotMode::Clone,
+        EvictionOptions::new(EvictionConfig {
+            max_entries: Some(WIDTH),
+            background_enabled: false,
+            ..Default::default()
+        })
+        .with_lru_reuse_window(2 * WIDTH as u64),
+    )
+    .unwrap();
+    cache.insert(0, 0).await;
+    cache.enable_profiling(true);
     sync_map.set_evict_callback(sync_stats.callback());
     async_map.set_evict_callback(async_stats.callback());
     let initial = (0..LIMIT).map(|k| (k, k));
@@ -293,11 +314,21 @@ async fn main() {
         let target = if rounds.is_multiple_of(2) { 17 } else { 61 };
         sync_round(&sync_map, &mut sync_stats, rounds, target);
         async_round(&async_map, &mut async_stats, rounds, target).await;
+        assert_eq!(cache.update_with(&0, |v| *v += 1).await, Some(()));
+        let end = rounds * WIDTH;
+        cache
+            .batch_insert((end - WIDTH + 1..=end).map(|k| (k, k)))
+            .await;
+        assert_eq!(cache.try_get(&0), Ok(Some(rounds)));
+        assert_eq!(cache.get(&0).await, Some(rounds));
+        assert_eq!(cache.len().await, WIDTH);
+        assert_eq!(cache.metrics_snapshot().evictions as usize, 1 + end - WIDTH);
         if last.elapsed() >= interval || start.elapsed() >= duration {
             println!(
                 "{}",
                 json!({
                     "event":"progress", "elapsed_ms":start.elapsed().as_millis(), "rounds":rounds,
+                    "scan_entries":end, "hot_key":rounds, "cache_evictions":cache.metrics_snapshot().evictions,
                     "callbacks_per_map":rounds * LIMIT, "worker_joins_per_map":rounds * 2,
                     "sync":sync_stats.report(sync_map.memory_stats().total_capacity),
                     "async":async_stats.report(async_map.memory_stats().await.total_capacity)
@@ -317,6 +348,10 @@ async fn main() {
     }
     sync_map.clear();
     async_map.clear().await;
+    cache.clear().await;
+    assert!(cache.is_empty().await);
+    assert_eq!(cache.eviction_runtime_stats().tracked_entries, 0);
+    assert!(!cache.lock_profile_details().await.is_empty());
     assert!(sync_map.is_empty() && async_map.is_empty().await);
     assert_eq!(sync_map.eviction_runtime_stats().tracked_entries, 0);
     assert_eq!(async_map.eviction_runtime_stats().tracked_entries, 0);
@@ -329,6 +364,7 @@ async fn main() {
         "{}",
         json!({
             "event":"complete", "elapsed_ms":start.elapsed().as_millis(), "rounds":rounds,
+            "scan_entries":rounds * WIDTH, "hot_key":rounds,
             "callbacks":rounds * 2 * LIMIT, "worker_joins":rounds * 4, "cancellations":rounds * 2,
             "worker_leases_remaining":0, "tracked_entries_after_clear":0
         })
