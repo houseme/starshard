@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Add immediate insert and removal on both maps, with Tokio timeouts that return uncommitted insert inputs. These operations defer capacity sweeps.
+- Support manual count and weight limits, removal reasons and occupancy counters on TTL maps.
+- Publish optional read directories, advance one migration source under shared routing and estimate storage retained across multiple snapshot views.
+
+- Add an opt-in LRU reuse window for scans interleaved with hot keys. It reuses the existing access and frequency metadata.
+- Query a `SnapshotView` by borrowed key, inspect retained capacity and iterate logical changes across views with `diff`.
+- Add `try_get`, `try_read_with`, `update_with`, `remove_if` and lazy capacity management for sync and Tokio maps.
+- Coalesce concurrent fallible loads with `loading::LoadingMap`. Limit in-flight initializers and invalidate pending loads on explicit edits.
+- Share a log sync across ordered changes with `DurableMap::commit_batch`. A crash can leave a replayable prefix. Configure a per-handle mutation log limit and inspect `log_bytes`.
+- Export metrics through the existing `serde` feature and include estimated copy costs in resize admission decisions.
 - Enable lock timing and application-driven resize recommendations with `advanced`. Enable worker startup explicitly and retain the returned handle.
 - Add separate sync and Tokio TTL maps with sliding refresh and budgeted reclamation under `lifecycle`.
 - Add the optional `persistence` feature for blocking local checkpoints, ordered log recovery and 2.5 snapshot import. With `async` and `advanced`, `DurableReplica::recover` restores a strict two-member primary and local disk follower. `full` includes persistence. Default features remain unchanged.
@@ -23,6 +33,11 @@ All notable changes to this project will be documented in this file.
 
 ### Performance
 
+- Reuse routing hashes on point removals with a fallback for different shard seeds.
+
+- Reuse the routing hash for in-place updates and record plain-map updates with one counter increment. Warm Tokio point operations check nested locks before queueing. Profiled point reads keep the future inline.
+- Move entries between uniquely owned shards under exclusive routing without reacquiring both shard locks for each key. Preserve lock profiling, shared-handle fallback and Tokio cancellation boundaries.
+- Reuse routing hashes on point hits and retry mismatched shard hashes on misses. Stream format-1 checkpoints and decode canonical rows directly into the recovered map.
 - Reuse the input buffer for single-shard write batches, even in large directories. Single-key replacement keeps the old value in a caller-owned slot until policy hooks finish.
 - Size weighted eviction candidates from the average entry weight and verify the selected prefix before removal. Avoid scanning shards for stable or shrinking layouts and reading the clock on empty TTL buckets.
 

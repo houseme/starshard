@@ -73,7 +73,7 @@ The table describes the development checkout. Use a local path dependency for ch
 | `persistence` | Versioned JSON checkpoints and a synchronized mutation log. Enables `serde` and `serde_json` |
 | `full` | All of the above |
 
-For a minimal synchronous build, set `default-features = false`. The async API requires `'static` keys and values. Its access methods are asynchronous, while constructors, `shard_count()`, `rebalance_status()` and `rebalance_telemetry()` are synchronous.
+For a minimal synchronous build, set `default-features = false`. The async API requires `'static` keys and values. Immediate access methods are synchronous, as are constructors, `shard_count()`, `rebalance_status()` and `rebalance_telemetry()`.
 
 ### Choosing a shard count
 
@@ -110,6 +110,44 @@ assert_eq!(map.get(&"jobs"), Some(1));
 - `batch_insert` counts new logical keys and the last value for a duplicate key wins. `batch_remove` counts successful deletions. `batch_get` preserves duplicates and returns `None` for each miss.
 - Stable layouts group work by shard. Batches can become visible in parts and cancellation can leave completed work in place. `len()` is an atomic counter that matches the stored key count once writes settle. For a single consistent read across keys, use a snapshot.
 
+### Immediate access and atomic edits
+
+```rust
+use starshard::{ShardedHashMap, SnapshotMode};
+
+let jobs = ShardedHashMap::with_snapshot_mode(8, SnapshotMode::Cow);
+jobs.insert(String::from("queued"), 2_u64);
+let before = jobs.snapshot_view();
+assert_eq!(jobs.update_with("queued", |n| { *n += 1; *n }), Some(3));
+assert_eq!(jobs.try_get("queued"), Ok(Some(3)));
+assert_eq!(jobs.try_insert("extra".into(), 4), Ok(None));
+assert_eq!(jobs.try_remove("extra"), Ok(Some(4)));
+assert_eq!(before.batch_get(["queued", "unknown"]), [Some(&2), None]);
+let after = jobs.snapshot_view();
+assert_eq!(before.diff(&after).count(), 1);
+assert_eq!(jobs.remove_if("queued", |_, n| *n == 3), Some(("queued".into(), 3)));
+```
+
+Both map types return `Err(WouldBlock)` immediately if a required read lock is unavailable. A miss returns `Ok(None)`. `try_get` and `try_read_with` are synchronous on both maps. The latter borrows the value for a short callback. Use `.await` for Tokio updates and conditional removals. An update callback runs once on a hit and may leave partial changes if it panics. Do not reenter the map from a callback.
+
+Call `try_insert(key, value)` and `try_remove(&key)` synchronously on either map. Contention returns the original `Err((key, value))` on insert and `Err(WouldBlock)` on removal. Success returns the previous value inside `Ok`, or `Ok(None)` when absent. Tokio also provides `get_timeout`, `insert_timeout` and `remove_timeout`. Append a `Duration` and use `.await` with a time driver. Timeout returns the same errors as contention. Dropping the future drops its inputs. The budget covers Tokio lock waits. Synchronous user code and policy bookkeeping cannot be preempted. Immediate and timed mutations update weights on commit and can exceed limits until an ordinary mutation, worker or explicit `enforce_eviction_limits()` runs.
+
+`with_capacity(entries, shards)` starts with lazy per-shard hints. `try_reserve(additional)` spreads the requested headroom across active slots. Skew can still trigger growth. `shrink_to_fit()` skips tables retained by Cow views. Reserve and shrink are asynchronous on the Tokio map.
+
+### Coalescing concurrent misses
+
+```rust
+use starshard::loading::LoadingMap;
+
+# tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+let cache = LoadingMap::<u64, String, std::io::Error>::new(8, 16);
+let value = cache.try_get_with_async(42, async { Ok("ready".to_owned()) }).await.unwrap();
+assert_eq!(value.as_str(), "ready");
+# });
+```
+
+Use `try_get_with` for blocking callers. Both APIs share the same reservations. Only the leader polls the async initializer. Explicit inserts and removals invalidate stale loads. Cancelling the leader wakes waiters with `LoadError::Cancelled`. Wrap the call in a Tokio timeout if needed. The limit applies to distinct active loads, including superseded initializers that have not exited. Resident data is unbounded, and the map has no implicit TTL.
+
 ## Snapshots
 
 | Mode | Capture cost and reuse |
@@ -136,6 +174,10 @@ Capture locks the directories and reads shards in order across both generations.
 `shared_snapshot()` materializes an `Arc<Vec<(K, V)>>`. Cached and Cow hits validate the epoch without acquiring routing. `iter()` returns owned copies, as an iterator for sync and a vector for async. `keys()` and `values()` clone only the requested side. With `advanced`, `cow_snapshot()` also uses the materialized representation. After mutations, `release_stale_snapshot()` drops the map’s stale cache reference without rebuilding it. Previously returned views remain valid. Versions identify changes, and `snapshot_at_version` only returns a matching current version.
 
 With `serde`, a sync map serializes as an object with `shard_count` and `entries`. Deserialization rebuilds the hasher with `S::default()`. Serializing a `SnapshotView` or the async `async_snapshot_serializable().await` wrapper produces an array of key/value pairs. Capture the view first to serialize a Cow snapshot without cloning its entries.
+
+A view supports borrowed `get`, `contains`, `keys`, `values`, ordered `batch_get` and lazy `diff`. Lookups check at most one shard in each generation without live map locks. `capacity()` sums held table slots. `older.additional_capacity(&newer)` excludes allocations shared with the newer view. These counts exclude key and value heap storage.
+
+Use `latest.retained_stats([&first, &second], |_, value| value.len())` to count extra tables, entries, capacity and estimated weight across older views. Each physical table counts once, excluding tables held by the reference view. The estimator decides how to account for sharing inside values.
 
 ## Resizing
 
@@ -164,6 +206,10 @@ assert_eq!(map.shard_count(), 32);
 
 During migration, new writes target the active layout. Reads check active shards before falling back to previous shards. Ordinary `remove`, `remove_borrowed` and `batch_remove` delete from the generation holding the key, avoiding promotion and allocation of an empty destination. Batch reads hold directories for bounded groups of keys so cold-shard initialization can progress between groups.
 
+For read-heavy layouts, `publish_read_directory()` atomically publishes an immutable copy of active shard handles under the routing lock. Point reads bypass the directory lock for those slots and still observe live data. Cold slots use normal lookup until republished. Layout replacement invalidates the copy. Call `release_read_directory()` to release it earlier. Both methods use `.await` on Tokio.
+
+For manual progress, `advance_rebalance_shared(&options)` moves keys under shared routing. Each move locks its destination and rechecks the source, skipping keys already deleted or promoted. Subsequent calls retire empty slots under exclusive routing. Repeat until complete and resume first if paused. Reported intervals include shared work and cannot be interpreted as global pauses.
+
 `advance_rebalance(n)` counts source slots. `advance_rebalance_with_options` limits entries with `batch_size` and checks `max_pause_ns` at safe boundaries. Zero disables the time cutoff. Lock waits, shard copies and user code can exceed a requested pause. Check `rebalance_telemetry()` for measured pauses and overruns. Progress is published at batch boundaries, including completed moves on cancellation or unwind.
 
 ### Supervised workers
@@ -183,6 +229,8 @@ assert_eq!(map.get(&1), Some(10));
 ## Capacity eviction
 
 Enable `lifecycle`. Choose LRU or LFU with `EvictionConfig`, or FIFO with `EvictionOptions`. Configure either `max_entries` globally or `max_items_per_shard` for each active route. Zero is a valid limit. A weight budget can accompany either limit.
+
+For scans interleaved with a small hot set, try `EvictionOptions::new(config).with_lru_reuse_window(2048)`. After a second access, LRU ranks the entry as if its last access occurred 2,048 policy events later. A new hit refreshes this advantage. Longer windows can delay adaptation to a new hot set. Zero preserves the default. This option leaves FIFO, LFU, entry limits and weight budgets unchanged.
 
 ```rust
 use starshard::{CapacityPolicy, EvictionConfig, EvictionOptions, ShardedHashMap, SnapshotMode};
@@ -208,13 +256,34 @@ assert_eq!(cache.get_borrowed("first"), None);
 
 The estimator runs under lock and should give stable weights for unchanged entries. It excludes retained snapshots and allocator overhead. FIFO preserves insertion age on replacement. LRU and LFU use logical access history. Snapshot scans and migration preserve ranking.
 
-- **Scheduling.** `try_with_manual_eviction` requires `background_enabled = false`. Mutations still enforce limits. The sync manual constructor accepts borrowed data. Worker-capable constructors require `'static` data. `try_with_eviction` and `try_with_eviction_options` return startup errors, while `with_eviction` panics on failure.
+- **Scheduling.** `try_with_manual_eviction` requires `background_enabled = false`. Ordinary mutations still enforce limits. The sync manual constructor accepts borrowed data. Worker-capable constructors require `'static` data. `try_with_eviction` and `try_with_eviction_options` return startup errors, while `with_eviction` panics on failure.
 - **Workers.** With background maintenance enabled, the last external map clone owns the worker lifetime. Async startup requires an entered Tokio runtime with time enabled. `spawn_eviction_task()` starts an explicit worker with cancellation and join support. `eviction_worker_status()` reports its state.
 - **Recovery.** In-flight operations, cancellation, panics and resizing may leave pending maintenance. Inspect `eviction_runtime_stats()` and call `enforce_eviction_limits()` or wait for a mutation or tick. `evict(n)` and `evict_lru(n)` target a remaining count and return the number removed.
 - **Callbacks.** `set_evict_callback` runs synchronously after map and metadata locks are released. It may reenter the map. Callback panics are isolated and nested dispatch on the same thread is suppressed. `clear_evict_callback` removes the callback.
 - **Metrics.** `metrics_snapshot()` and `reset_metrics()` operate on shared per-element counters even without a policy. Counters are sampled individually. Check exact totals after writers stop.
 
-Constructors reject TTL, custom predicates and conflicting count limits. Capacity-managed maps reject replicated writes before applying them.
+Ordinary sharded map constructors reject legacy TTL settings, custom predicates and conflicting count limits. Capacity-managed maps reject replicated writes before applying them.
+
+### Combining TTL and capacity limits
+
+`ttl::TtlMap` and `ttl::AsyncTtlMap` accept manual capacity options with a TTL on each write. Global count or weight limits lock all shards in order. A per-shard limit alone locks only the target shard. Expiration precedes capacity selection. Use `set_removal_callback` to receive `Expired`, `Capacity` or `Explicit` after unlocking. `ttl_stats()` reports these counts and physical occupancy including pending expirations. Each removal advances the version once. Replacing a live value counts as a write. Sliding renewal keeps the content version. A zero TTL retires the record immediately.
+
+```rust
+use starshard::{EvictionConfig, EvictionOptions, ttl::TtlMap};
+use std::time::Duration;
+
+let limits = EvictionOptions::new(EvictionConfig {
+    max_entries: Some(2),
+    background_enabled: false,
+    ..Default::default()
+}).with_memory_budget(4, |_: &u64, value: &String| value.len());
+let cache = TtlMap::try_with_eviction(4, limits).unwrap();
+let ttl = Duration::from_secs(60);
+cache.insert(1, "one".to_owned(), ttl).unwrap();
+cache.insert(2, "two".to_owned(), ttl).unwrap();
+assert_eq!(cache.ttl_stats().evicted, 1);
+assert_eq!(cache.get_and_refresh(&2, ttl).unwrap().as_deref(), Some("two"));
+```
 
 ## Transactions and replication
 
@@ -262,7 +331,13 @@ Drive `AutoScaler::tick` periodically from your application. Supply current memo
 - With `persistence`, open a dedicated, trusted local directory with `persistence::DurableMap::create` or `open`. This blocking adapter synchronizes each log append before acknowledging it. Keep a stable, JSON-round-trippable schema. `checkpoint()` compacts the log. After an ambiguous write, stop and reopen to check the sequence. If you store the last acknowledged sequence independently, `open_at_least(dir, sequence)` rejects an intact but older log. `repair_incomplete_tail_at_least` checks the same minimum before truncating. Equal sequence numbers cannot distinguish two different histories. See the [recovery contract](src/persistence.rs).
 - With `persistence`, `async` and `advanced`, `DurableReplica::recover(store).await` returns an in-memory primary and a local disk follower. Only replicated operations enter the log. A successful replicated call requires both acknowledgements. A timeout may leave the append in flight. Quiesce writers and reconcile the disk watermark before resuming.
 
+With `serde`, serialize metric snapshots, lock details and rebalance telemetry directly. Process-local instants are omitted. Call `set_copy_bytes_per_entry` on the scaler to include estimated temporary copying in memory admission.
+
+`DurableMap::commit_batch` synchronizes a sequence of `persistence::Change` operations in one log flush. An interrupted batch can recover a complete prefix. `set_log_limit` caps mutation bytes for the current handle and triggers checkpoint compaction as needed. Reapply it on reopen. Snapshot and staging space are additional.
+
 ## Benchmarks
+
+The [comparison workspace](compare/README.md) isolates competitor dependencies. The [approved plan](docs/ROADMAP-2.6-2.9.md) describes workload parity and release criteria.
 
 Run from a checkout. Criterion measures batch timing and throughput. `migration_access` isolates reads and deletes against the previous generation. The contention benchmarks use persistent workers. Additional filters include `concurrent_read_paths`, `concurrent_cached_snapshot`, `snapshot_modes` and `shared_snapshot`.
 

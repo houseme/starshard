@@ -109,6 +109,44 @@ assert_eq!(map.get(&"jobs"), Some(1));
 - `batch_insert` 返回新增逻辑键数，重复键保留最后写入的值。`batch_remove` 返回实际删除数。`batch_get` 保留输入顺序和重复位置，缺失位置返回 `None`。
 - 分片布局稳定时，批量操作按分片分组。其他调用可以观察到部分完成的批次，取消后已提交的修改仍会保留。`len()` 使用原子计数，写入结束后与实际键数一致。跨键读取需要同一时点的数据时，请使用快照。
 
+### 非阻塞访问和原子编辑
+
+```rust
+use starshard::{ShardedHashMap, SnapshotMode};
+
+let jobs = ShardedHashMap::with_snapshot_mode(8, SnapshotMode::Cow);
+jobs.insert(String::from("queued"), 2_u64);
+let before = jobs.snapshot_view();
+assert_eq!(jobs.update_with("queued", |n| { *n += 1; *n }), Some(3));
+assert_eq!(jobs.try_get("queued"), Ok(Some(3)));
+assert_eq!(jobs.try_insert("extra".into(), 4), Ok(None));
+assert_eq!(jobs.try_remove("extra"), Ok(Some(4)));
+assert_eq!(before.batch_get(["queued", "unknown"]), [Some(&2), None]);
+let after = jobs.snapshot_view();
+assert_eq!(before.diff(&after).count(), 1);
+assert_eq!(jobs.remove_if("queued", |_, n| *n == 3), Some(("queued".into(), 3)));
+```
+
+若任一必要读锁不可用，两个映射都立即返回 `Err(WouldBlock)`。缺失返回 `Ok(None)`。`try_get` 和 `try_read_with` 在两端都是同步方法，后者仅在短回调内借用值。Tokio 的原地更新和条件删除需要 `.await`。更新命中时闭包只执行一次，发生 panic 时已完成的修改可能保留。回调不得重入映射。
+
+两端都可以同步调用 `try_insert(key, value)` 和 `try_remove(&key)`。写入遇忙返回原始 `Err((key, value))`，删除遇忙返回 `Err(WouldBlock)`。成功时返回 `Ok(旧值)`，无旧值为 `Ok(None)`。Tokio 的 `get_timeout`、`insert_timeout`、`remove_timeout` 在相应参数后追加 `Duration` 并使用 `.await`，需要开启时间驱动。超时沿用遇忙返回值，取消 Future 会丢弃输入。超时约束 Tokio 锁等待，同步用户代码和策略记账无法抢占。立即和限时写删在提交时更新权重，容量清理由常规修改、维护任务或显式 `enforce_eviction_limits()` 完成。在此之前可能超限。
+
+`with_capacity(预期条目数, 分片数)` 保留惰性分配。`try_reserve(额外条目数)` 按活动槽均摊预留，分布倾斜仍可能触发扩容。`shrink_to_fit()` 跳过仍被 Cow 视图持有的表。Tokio 版预留、收缩均需等待。
+
+### 合并同键加载
+
+```rust
+use starshard::loading::LoadingMap;
+
+# tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+let cache = LoadingMap::<u64, String, std::io::Error>::new(8, 16);
+let value = cache.try_get_with_async(42, async { Ok("ready".to_owned()) }).await.unwrap();
+assert_eq!(value.as_str(), "ready");
+# });
+```
+
+同步调用方使用 `try_get_with`，两端共享同一轮加载。仅发起方执行初始化，主动写入或删除会阻止旧加载结果回填。取消发起方会令等待者收到 `LoadError::Cancelled`，需要超时时可在调用处使用 Tokio 的超时机制。上限约束尚未结束的加载，含被覆盖后仍在执行的初始化。当前不限制驻留值数量，也不隐式启用 TTL。
+
 ## 快照
 
 | 模式 | 捕获和复用成本 |
@@ -135,6 +173,10 @@ assert_ne!(before.version(), map.snapshot_view().version());
 `shared_snapshot()` 会生成 `Arc<Vec<(K, V)>>`。在 Cached 和 Cow 模式下，缓存命中只需校验版本，无需获取路由锁。`iter()` 返回拥有所有权的条目，同步版返回迭代器，异步版返回向量。`keys()` 和 `values()` 只复制需要的一侧。`advanced` 的 `cow_snapshot()` 也使用已生成的条目向量。写入后可用 `release_stale_snapshot()` 释放映射持有的失效缓存引用，已返回的快照仍然有效。版本用于标识变化，`snapshot_at_version` 只返回匹配的当前版本。
 
 启用 `serde` 后，同步 map 序列化为包含 `shard_count` 和 `entries` 的对象，反序列化时通过 `S::default()` 重建哈希器。`SnapshotView` 和异步 `async_snapshot_serializable().await` 返回的包装类型都序列化为键值对数组。先捕获 Cow 视图再序列化可避免复制键和值。
+
+视图支持借用查询 `get`、`contains`、`keys`、`values`、按顺序返回的 `batch_get` 和惰性 `diff`。查询不获取原表锁，每代至多检查一个分片。`capacity()` 统计持有的表容量，`older.additional_capacity(&newer)` 排除与新视图共享的表。两者均不计键和值内部的堆分配。
+
+用 `latest.retained_stats([&first, &second], |_, value| value.len())` 估算多份旧视图额外占用。统计排除当前视图仍持有的表，按物理表去重，报告表数、条目数、容量及自定义权重。值内部共享的堆内存需要由估算函数自行处理。
 
 ## 调整分片数量
 
@@ -163,6 +205,10 @@ assert_eq!(map.shard_count(), 32);
 
 迁移开始后，新写入进入当前代。读取先查当前代，未命中时回查上一代。普通 `remove`、`remove_borrowed` 和 `batch_remove` 直接从键所在的一代删除，省去搬迁和创建空目标分片的开销。批量读取分组持有目录锁，冷分片可以在组间初始化。
 
+读多写少时可调用 `publish_read_directory()`，在路由锁内发布当前分片引用的不可变副本。点查已发布槽位时跳过目录锁，数据仍实时可见。未初始化槽位按需回查，重新发布可纳入新槽位。切换布局自动失效，或用 `release_read_directory()` 主动释放。Tokio 版这两个方法都需要 `.await`。
+
+可用 `advance_rebalance_shared(&options)` 逐批手动推进。搬迁时持有共享路由，先锁目标，再复核来源，跳过已删除或已搬迁的键。后续调用在独占路由下回收空槽。重复调用直到完成，暂停时先恢复。此模式的耗时包含共享路由下的搬迁，不能当作全局停顿。
+
 `advance_rebalance(n)` 按源槽位计数。`advance_rebalance_with_options` 通过 `batch_size` 限制条目数，在安全提交边界检查 `max_pause_ns`。传入 0 关闭时间限制。锁等待、分片复制和用户代码可能使实际耗时超过预算，可用 `rebalance_telemetry()` 查看实测暂停时间和超限次数。进度在批次边界公布，取消或异常展开时也会计入已经完成的搬迁。
 
 ### 后台迁移任务
@@ -182,6 +228,8 @@ assert_eq!(map.get(&1), Some(10));
 ## 容量淘汰
 
 启用 `lifecycle` 后，可通过 `EvictionConfig` 选择 LRU 或 LFU，通过 `EvictionOptions` 选择 FIFO。全局条目上限 `max_entries` 和按当前路由计算的分片上限 `max_items_per_shard` 互斥，0 是有效上限。两者均可配合权重预算使用。
+
+若小规模热点和连续扫描交替出现，可试用 `EvictionOptions::new(config).with_lru_reuse_window(2048)`。条目第二次被访问后，LRU 排序时将其最近访问时间戳向后推 2,048 个策略事件。再次命中只刷新窗口，较长窗口可能延缓热点切换。默认值 0 保持原有行为。FIFO、LFU、条目上限和权重预算均不受影响。
 
 ```rust
 use starshard::{CapacityPolicy, EvictionConfig, EvictionOptions, ShardedHashMap, SnapshotMode};
@@ -207,13 +255,34 @@ assert_eq!(cache.get_borrowed("first"), None);
 
 估算函数在锁内执行，应对相同条目状态给出稳定权重。权重预算不包含旧快照和分配器开销。FIFO 替换值时保留插入时间顺序，LRU 和 LFU 使用逻辑访问历史。快照扫描和物理迁移保持原有排名。
 
-- **调度方式**　`try_with_manual_eviction` 要求 `background_enabled = false`，成功修改后仍会执行容量维护。同步手动构造器接受借用数据。支持后台任务的构造器要求数据满足 `'static`。`try_with_eviction` 和 `try_with_eviction_options` 返回启动错误，`with_eviction` 在失败时会 panic。
+- **调度方式**　`try_with_manual_eviction` 要求 `background_enabled = false`，常规修改后仍会执行容量维护。同步手动构造器接受借用数据。支持后台任务的构造器要求数据满足 `'static`。`try_with_eviction` 和 `try_with_eviction_options` 返回启动错误，`with_eviction` 在失败时会 panic。
 - **任务管理**　自动维护在最后一个外部 map 句柄释放后停止。异步启动需要已进入启用时间驱动的 Tokio 运行时。`spawn_eviction_task()` 可显式启动支持取消和等待结束的任务，`eviction_worker_status()` 返回其状态。
 - **异常恢复**　并发、取消、panic 和调整分片数量都可能留下待处理的维护工作。可检查 `eviction_runtime_stats()`，调用 `enforce_eviction_limits()` 或等后续修改和定时维护处理。`evict(n)` 和 `evict_lru(n)` 的参数是目标剩余条目数，返回实际删除数。
 - **回调**　`set_evict_callback` 在释放数据锁和元数据锁后同步执行，允许重新访问 map。回调 panic 会被隔离，同线程嵌套通知会被抑制。`clear_evict_callback` 移除回调。
 - **指标**　即使没有配置容量策略，`metrics_snapshot()` 和 `reset_metrics()` 也可读取或重置按元素累计的共享计数器。各计数器独立采样，核对精确总数时应先停止写入。
 
-容量构造器拒绝 TTL、自定义淘汰谓词，以及相互冲突的数量限制。启用容量策略的 map 会在执行副本写入前拒绝该请求。
+普通分片映射的容量构造器拒绝旧版 TTL 选项、自定义淘汰谓词，以及相互冲突的数量限制。启用容量策略的映射 会在执行副本写入前拒绝该请求。
+
+### 联合使用过期和容量限制
+
+`ttl::TtlMap` 和 `ttl::AsyncTtlMap` 接受手动容量选项，每次写入单独指定 TTL。全局条数或权重限制按顺序锁定全部分片，仅设分片上限时只锁目标分片。先清理到期项，再按策略淘汰。通过 `set_removal_callback` 在锁外接收 `Expired`、`Capacity` 或 `Explicit`，`ttl_stats()` 按原因计数并报告尚未回收的物理占用。每次物理移除推进一次版本。覆盖存活值只计写入，滑动续期保持内容版本，零 TTL 立即回收。
+
+```rust
+use starshard::{EvictionConfig, EvictionOptions, ttl::TtlMap};
+use std::time::Duration;
+
+let limits = EvictionOptions::new(EvictionConfig {
+    max_entries: Some(2),
+    background_enabled: false,
+    ..Default::default()
+}).with_memory_budget(4, |_: &u64, value: &String| value.len());
+let cache = TtlMap::try_with_eviction(4, limits).unwrap();
+let ttl = Duration::from_secs(60);
+cache.insert(1, "one".to_owned(), ttl).unwrap();
+cache.insert(2, "two".to_owned(), ttl).unwrap();
+assert_eq!(cache.ttl_stats().evicted, 1);
+assert_eq!(cache.get_and_refresh(&2, ttl).unwrap().as_deref(), Some("two"));
+```
 
 ## 事务和副本写入
 
@@ -263,7 +332,13 @@ assert!(report.worker.is_none());
 - 启用 `persistence` 后，使用 `persistence::DurableMap::create` 或 `open` 操作可信的本地专用目录。该阻塞式适配器在每次日志同步后确认，键值必须支持稳定的 JSON 往返转换。用 `checkpoint()` 压缩日志。写入结果不确定时应停写、重开并核对序号。若独立保存了该数据流最近确认的序号，`open_at_least(dir, sequence)` 可拒绝完整但较旧的日志。`repair_incomplete_tail_at_least` 会在截断前先检查该下限。序号相同的不同历史无法仅凭序号区分。详见[恢复契约](src/persistence.rs)。
 - 同时启用 `persistence`、`async` 和 `advanced` 后，`DurableReplica::recover(store).await` 返回内存主表和本地磁盘副本。只有副本写入接口进入日志，成功需要两端确认。超时时磁盘操作可能仍在进行，应先停写并核对落盘序号。
 
+启用 `serde` 可直接序列化指标快照、锁明细及迁移遥测，进程内时刻不会写出。扩缩容控制器的 `set_copy_bytes_per_entry` 可把每条目估算复制成本计入内存准入。
+
+`DurableMap::commit_batch` 支持多个 `persistence::Change` 共用一次日志同步。中断后可能恢复出一部分完整记录。`set_log_limit` 限制本次打开期间的变更日志字节，必要时自动生成检查点，重开后需重新设置。快照和临时文件另计。
+
 ## 基准测试
+
+[独立对照项目](compare/README.md)隔离竞品依赖。工作负载、比较口径和验收目标见[已确认的方案](docs/ROADMAP-2.6-2.9.md)。
 
 在仓库根目录执行以下命令。Criterion 测量批次耗时与吞吐，`migration_access` 单独测量上一代数据的读取和删除。并发基准复用工作线程，还可使用 `concurrent_read_paths`、`concurrent_cached_snapshot`、`snapshot_modes` 和 `shared_snapshot` 等过滤条件。
 

@@ -85,8 +85,9 @@ Limitations
 ------------
 - Supports stop-the-world shard rebalancing via `rebalance_to(...)` and online incremental migration via
   `start_rebalance_online(...)` + `advance_rebalance(...)`.
-- Lifecycle features currently provide introspection/utilities (e.g. per-shard load, drain, memory stats),
-  but do not implement a built-in autonomous TTL eviction engine.
+- TTL maps support optional capacity limits and explicit cleanup. No TTL worker starts automatically.
+- Immediate and timed mutations leave global capacity maintenance pending.
+  Use ordinary writes, a worker or explicit maintenance to enforce limits.
 - Iteration allocates temporary vectors proportional to initialized shards (to snapshot).
 - Not lock-free; large writer pressure can still cause convoying on hot shards.
 
