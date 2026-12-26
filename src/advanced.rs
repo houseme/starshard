@@ -252,6 +252,7 @@ where
 
 /// Lock profile for diagnostics.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct LockProfile {
     /// Shard identifier
     pub shard_id: usize,

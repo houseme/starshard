@@ -86,6 +86,7 @@ pub struct ScaleSample {
 
 /// Explanation of a scaling decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub enum ScaleDecision {
     /// Within the load band or already at a configured bound.
     Stable,

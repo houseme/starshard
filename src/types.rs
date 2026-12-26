@@ -39,6 +39,7 @@ pub enum SnapshotMode {
 /// - `avg_load`: average load across initialized shards
 /// - `max_load`: maximum load in any shard
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct ShardStats {
     /// Number of shards that have been allocated.
     pub initialized: usize,

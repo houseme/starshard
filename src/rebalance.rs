@@ -29,6 +29,7 @@ impl Default for RebalanceOptions {
 
 /// Rebalance execution report.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct RebalanceReport {
     /// Previous shard slot count.
     pub from_shards: usize,
@@ -55,6 +56,7 @@ pub struct RebalanceStatus {
 
 /// Result of a bounded entry migration batch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct RebalanceBatchReport {
     /// Entries physically promoted by this batch (excluding foreground writes).
     pub moved_entries: usize,
@@ -72,6 +74,7 @@ pub struct RebalanceBatchReport {
 /// Entry and source-slot counts are published together at batch boundaries,
 /// including partial batches that unwind or are cancelled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct RebalanceTelemetry {
     /// Monotonically increasing migration identifier.
     pub generation: u64,

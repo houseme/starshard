@@ -9,6 +9,7 @@ use std::time::Instant;
 
 /// Physical lock observed during a map operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub enum LockTarget {
     /// The gate pinning the current topology.
     Routing,
@@ -24,6 +25,7 @@ pub enum LockTarget {
 
 /// Lock mode of one group of samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub enum LockAccess {
     /// Shared acquisition.
     Read,
@@ -38,6 +40,7 @@ pub enum LockAccess {
 /// Timings include scheduler and instrumentation overhead. Holds include nested
 /// work, so totals from different targets must not be added as wall time.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct LockProfileDetail {
     /// Active routing generation, starting at zero.
     pub generation: u64,

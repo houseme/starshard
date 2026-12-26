@@ -276,6 +276,7 @@ impl<K, V> Clone for EvictionOptions<K, V> {
 
 /// Additional lifecycle observations, sampled independently of map snapshots.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct EvictionRuntimeStats {
     /// Whether capacity tracking was installed at construction.
     pub enabled: bool,
@@ -296,6 +297,7 @@ pub struct EvictionRuntimeStats {
     /// Callbacks suppressed to prevent synchronous reentrant callback recursion.
     pub suppressed_callbacks: u64,
     /// Most recent committed eviction time.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub last_evict_time: Option<std::time::Instant>,
     /// Latest maintenance duration before callback dispatch and retired-data destruction.
     pub last_eviction_duration: std::time::Duration,
@@ -316,6 +318,7 @@ pub struct ShardEvictionStats {
 
 /// Metrics collected during operation.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct MetricsStats {
     /// Total insert operations
     pub total_inserts: u64,
@@ -330,6 +333,7 @@ pub struct MetricsStats {
     /// Total evictions performed
     pub evictions: u64,
     /// Last eviction time
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub last_evict_time: Option<std::time::Instant>,
     /// Current hit rate
     pub hit_rate: f64,
@@ -425,6 +429,7 @@ impl AtomicMetrics {
 
 /// Memory utilization statistics.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct MemoryStats {
     /// Number of initialized shards
     pub shards_allocated: usize,
@@ -569,6 +574,7 @@ impl<K, V> ExactSizeIterator for DrainIterator<K, V> {
 
 /// Per-shard load tracking for diagnostics.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct PerShardLoad {
     /// Shard index
     pub shard_idx: usize,
