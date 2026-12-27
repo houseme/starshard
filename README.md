@@ -10,17 +10,17 @@ English | [简体中文](README_CN.md)
 
 Starshard is a concurrent Rust hash map with synchronous and Tokio APIs. It allocates shards on demand, supports atomic per-key updates and captures consistent snapshots while the shard layout changes.
 
-**2.5.0** reduces work during online resizing, avoids allocating empty shards for conditional misses and protects bulk removals from a failed copy-on-write preparation. See the [changelog](CHANGELOG.md) and [upgrade guide](MIGRATION-1X-TO-2X.md).
+**3.0.0** adds nonblocking entry operations, shared online resizing, expiring loading caches and optional local persistence. See the [3.0 upgrade notes](CHANGELOG.md#300---2026-12-27) or the [earlier 1.x to 2.x guide](MIGRATION-1X-TO-2X.md).
 
 [Getting started](#getting-started) · [Operations](#operations) · [Snapshots](#snapshots) · [Resizing](#resizing) · [Eviction](#capacity-eviction) · [Stress tests](#reproducible-stress-runs) · [Roadmap](ROADMAP.md)
 
 ## Getting started
 
-For the 2.5.0 release, use this dependency. When testing an unpublished checkout, use a local `path` dependency instead of the registry version.
+To upgrade from 2.x, change the Cargo requirement to 3.0.0. Rayon remains the only default feature.
 
 ```toml
 [dependencies]
-starshard = "2.5.0"
+starshard = "3.0.0"
 ```
 
 ```rust
@@ -42,7 +42,7 @@ Add Tokio directly for the runtime and macros. This configuration also enables t
 
 ```toml
 [dependencies]
-starshard = { version = "2.5.0", features = ["async", "lifecycle"] }
+starshard = { version = "3.0.0", features = ["async", "lifecycle"] }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 ```
 
@@ -61,7 +61,7 @@ async fn main() {
 
 ### Feature flags
 
-The table describes the development checkout. Use a local path dependency for changes since 2.5.0.
+In 3.0, `full` also enables `persistence`. Select individual features if you do not need the durable map.
 
 | Feature | Capabilities |
 | --- | --- |
@@ -81,7 +81,7 @@ For a minimal synchronous build, set `default-features = false`. The async API r
 
 `shard_utilization()` reads the fraction of initialized slots as a percentage without locking their data. `shard_stats()` also samples occupancy, empty shards and maximum load. Both describe the active generation. During resizing, `memory_stats()` includes both generations. Tune shard counts using key distribution and contention, since a single hot key still serializes writers.
 
-On the development branch, shard selection still uses the remainder of the original hash. Inside each shard the table folds higher bits into the bucket index, reducing clustering for power-of-two shard counts. Iteration order may change. Stored formats are unchanged.
+In 3.0, shard selection still uses the remainder of the original hash. Inside each shard the table folds higher bits into the bucket index, reducing clustering for power-of-two shard counts. Iteration order may change. Stored formats are unchanged.
 
 On Linux, ordinary synchronous reads and inserts can reach a warm shard directly. The index covers the first `min(shard_count, 64)` slots at first use. One atomic load checks both the layout and routing flags. Under the data lock, the expected shard count must match the entire routing word, including clear publication and profiling flags. Up to 64 initialized lock handles can stay allocated for the lifetime of the map. Resizing detaches their old tables, waits for in-flight operations and may allocate replacement locks. Other slots and platforms use a lazy directory with 16 striped reader locks. A busy stripe falls back to normal routing. A warm read uses a mask for power-of-two shard counts and a full-width remainder otherwise. Layout changes wait for users of the old directory to finish. Synchronous data shards use `parking_lot` and separate the lock counter from table metadata while preserving recovery after a writer panic. Allow for extra space per initialized shard and a slot index even in sparse maps. Measure throughput, P99 and memory with your key distribution.
 
@@ -110,7 +110,7 @@ map.entry("jobs").and_modify(|n| *n += 1);
 assert_eq!(map.get(&"jobs"), Some(1));
 ```
 
-- An entry variant records what existed when the handle was created. Each mutating method rechecks the key under lock. A chain of calls has no shared lock across methods. In this checkout, `OccupiedEntry::remove_entry()` and its Tokio counterpart return the key stored at removal time, which can differ from the lookup key even when both compare equal.
+- An entry variant records what existed when the handle was created. Each mutating method rechecks the key under lock. A chain of calls has no shared lock across methods. In 3.0, `OccupiedEntry::remove_entry()` and its Tokio counterpart return the key stored at removal time, which can differ from the lookup key even when both compare equal.
 - `compute_if_absent` is an alias for get-or-create. The synchronous `compute_if_present` callback receives `&V` and the async one receives an owned clone. Returning `None` deletes the key.
 - User callbacks running under shard locks must avoid reentering the same map, including through a clone. Keep these callbacks short.
 - `batch_insert` counts new logical keys and the last value for a duplicate key wins. `batch_remove` counts successful deletions. `batch_get` preserves duplicates and returns `None` for each miss.
@@ -242,7 +242,7 @@ Use `latest.retained_stats([&first, &second], |_, value| value.len())` to count 
 
 Choose the target shard count explicitly. `rebalance_to(target, RebalanceOptions::default())` stages the replacement under exclusive routing. With `background = true` it advances cooperatively and still waits for completion.
 
-The development branch also supports shared routing while resizing in the caller. `RebalanceMode::Shared` always advances in batches, resuming and finishing an existing migration before reaching the requested layout. `moved_entries` counts moves made by this call, excluding other assistants and foreground promotions. On Tokio, append `.await`. Cancellation leaves the migration resumable. `Exclusive` preserves the options of `rebalance_to`.
+Use shared routing to resize in the caller. `RebalanceMode::Shared` always advances in batches, resuming and finishing an existing migration before reaching the requested layout. `moved_entries` counts moves made by this call, excluding other assistants and foreground promotions. On Tokio, append `.await`. Cancellation leaves the migration resumable. `Exclusive` preserves the options of `rebalance_to`.
 
 ```rust
 use starshard::{RebalanceMode, RebalanceOptions, ShardedHashMap};
@@ -451,7 +451,7 @@ assert_eq!(stats.sequence, store.sequence()?);
 
 For migration P99, append a positive repeat count after `shared` or `exclusive` in [tail_bench](examples/tail_bench.rs). With multiple runs, it pools foreground samples, reports median migration time and keeps each trial. The [soak runner](scripts/run_release_soak.sh) checks process exit and cleanup and records RSS separately.
 
-The [development measurements](ROADMAP_VALIDATION.md) cover DashMap, disabled Tokio diagnostics, weighted hit rates and a small Linux host. With sampling disabled, Tokio point operations check a shared routing flag. TRACE spans and `advanced` lock profiling have independent switches.
+The [benchmark results](ROADMAP_VALIDATION.md) cover DashMap, disabled Tokio diagnostics, weighted hit rates and a small Linux host. With sampling disabled, Tokio point operations check a shared routing flag. TRACE spans and `advanced` lock profiling have independent switches.
 
 The [comparison workspace](compare/README.md) isolates competitor dependencies. The [approved plan](docs/ROADMAP-2.6-2.9.md) describes workload parity and release criteria.
 

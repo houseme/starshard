@@ -10,17 +10,17 @@
 
 Starshard 是一个支持同步和 Tokio 异步调用的 Rust 并发哈希表。分片按需分配，单键更新具有原子性，在线调整分片数量时仍可获取一致快照。
 
-**2.5.0** 减少了在线迁移时的重复查找和复制。条件更新未命中时保留空槽位，批量清空前先完成写时复制准备。详见[变更记录](CHANGELOG.md)和[升级指南](MIGRATION-1X-TO-2X_CN.md)。
+**3.0.0** 新增非阻塞条目操作、共享在线迁移、支持过期的加载缓存和可选本地持久化。详见 [3.0 升级说明](CHANGELOG.md#300---2026-12-27)和[此前的 1.x 到 2.x 升级指南](MIGRATION-1X-TO-2X_CN.md)。
 
 [快速开始](#快速开始) · [常用操作](#常用操作) · [快照](#快照) · [调整分片数量](#调整分片数量) · [容量淘汰](#容量淘汰) · [并发压测](#可复现的并发压测) · [路线图](ROADMAP.md)
 
 ## 快速开始
 
-2.5.0 发布后可使用以下依赖配置。发布前验证本地代码时，可使用指向仓库目录的 `path` 依赖。
+从 2.x 升级时，请将 Cargo 依赖版本改为 3.0.0。默认仍只开启 `rayon`。
 
 ```toml
 [dependencies]
-starshard = "2.5.0"
+starshard = "3.0.0"
 ```
 
 ```rust
@@ -42,7 +42,7 @@ assert_eq!(counters.read_with("requests", |n| *n > 0), Some(true));
 
 ```toml
 [dependencies]
-starshard = { version = "2.5.0", features = ["async", "lifecycle"] }
+starshard = { version = "3.0.0", features = ["async", "lifecycle"] }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 ```
 
@@ -60,6 +60,8 @@ async fn main() {
 ```
 
 ### 特性开关
+
+3.0 的 `full` 还会启用 `persistence`。不需要本地持久化时，可按需选择特性。
 
 | 特性 | 能力 |
 | --- | --- |
@@ -79,7 +81,7 @@ async fn main() {
 
 `shard_utilization()` 仅读取目录，返回已初始化槽位的百分比。`shard_stats()` 还统计条目分布、空分片数和最大负载。两者只反映当前代。迁移期间 `memory_stats()` 会计入新旧两代。选择分片数时应结合键分布和竞争情况，针对同一个热点键的写入仍会串行执行。
 
-开发版仍按原始哈希取余选择分片。分片内部将哈希高位折入桶索引，减少分片数为 2 的幂时的桶聚集。遍历顺序可能变化，持久化格式保持不变。
+3.0 仍按原始哈希取余选择分片。分片内部将哈希高位折入桶索引，减少分片数为 2 的幂时的桶聚集。遍历顺序可能变化，持久化格式保持不变。
 
 Linux 稳定布局下，普通同步点读和插入可直接访问已初始化的分片。首次建立索引时覆盖前 `min(分片数, 64)` 个槽位。一次原子读取同时检查布局和路由标记，持有数据锁后再将预期分片数与整个路由状态比较，确认布局和开关仍允许直接访问。映射存续期间最多保留 64 个已初始化的锁句柄，换代时会移出旧表，可能需要新建锁。其他槽位和平台按需使用 16 条读锁保护共享目录。目录条带遇忙时回到常规路由。热读命中时，分片数为 2 的幂则使用掩码，其他布局保留完整的 64 位取余。切换布局前会等待使用旧目录的操作退出。同步数据分片使用 `parking_lot`，将锁计数与表元数据分开对齐，并保留写入 panic 后的恢复与诊断。已经初始化的分片会增加内存开销，稀疏大目录也需要额外的槽位索引。请用实际键分布同时测吞吐、P99 和内存。
 
@@ -111,7 +113,7 @@ assert_eq!(map.get(&"jobs"), Some(1));
 - `Entry` 的类型反映句柄创建时的状态。每个修改方法都会在锁内重新检查键，链式调用不会一直持有同一把锁。
 - `compute_if_absent` 等价于缺失时初始化。`compute_if_present` 的同步回调接收 `&V`，异步回调接收复制出的 `V`。回调返回 `None` 时删除该键。
 - 持锁执行的回调应尽量简短，不能通过原 map 或它的克隆再次操作同一张表。
-- 在当前开发版本中，同步和异步 `OccupiedEntry::remove_entry()` 都返回删除时实际存储的键值对。按 `Eq` 相等的查询键和存储键可以携带不同信息。
+- 在 3.0 中，同步和异步 `OccupiedEntry::remove_entry()` 都返回删除时实际存储的键值对。按 `Eq` 相等的查询键和存储键可以携带不同信息。
 - `batch_insert` 返回新增逻辑键数，重复键保留最后写入的值。`batch_remove` 返回实际删除数。`batch_get` 保留输入顺序和重复位置，缺失位置返回 `None`。
 - 分片布局稳定时，批量操作按分片分组。其他调用可以观察到部分完成的批次，取消后已提交的修改仍会保留。`len()` 使用原子计数，写入结束后与实际键数一致。跨键读取需要同一时点的数据时，请使用快照。
 
@@ -241,7 +243,7 @@ assert_ne!(before.version(), map.snapshot_view().version());
 
 调用者指定目标分片数。`rebalance_to(target, RebalanceOptions::default())` 在独占路由锁期间准备新布局。设置 `background = true` 时分批推进，方法仍会等待迁移完成。
 
-开发版可在当前调用中选择共享路由并等待迁移完成。`RebalanceMode::Shared` 始终分批推进，先恢复并完成已有迁移，再到达目标布局。返回的 `moved_entries` 仅统计本次调用实际搬迁的记录，不计其他工作者和前台提升。Tokio 版本在调用后加 `.await`，取消后可继续推进。`Exclusive` 沿用 `rebalance_to` 的配置。
+3.0 可在当前调用中选择共享路由并等待迁移完成。`RebalanceMode::Shared` 始终分批推进，先恢复并完成已有迁移，再到达目标布局。返回的 `moved_entries` 仅统计本次调用实际搬迁的记录，不计其他工作者和前台提升。Tokio 版本在调用后加 `.await`，取消后可继续推进。`Exclusive` 沿用 `rebalance_to` 的配置。
 
 ```rust
 use starshard::{RebalanceMode, RebalanceOptions, ShardedHashMap};
@@ -391,7 +393,7 @@ assert!(map.compare_and_swap(&"left", &7, 8).is_success());
 
 ## 诊断与可选功能
 
-以下接口适用于当前开发版本。请使用本地路径依赖验证。
+使用锁诊断与自动扩缩容时，请启用 `advanced` 特性。
 
 ```rust
 use starshard::{ShardedHashMap, autoscale::{AutoScaler, ScaleSample}};
@@ -452,7 +454,7 @@ assert_eq!(stats.sequence, store.sequence()?);
 
 在 [tail_bench](examples/tail_bench.rs) 的 `shared` 或 `exclusive` 后可追加正整数指定重复次数。多轮模式合并前台操作样本计算 P99，报告迁移耗时的中位数并保留逐轮结果。[长稳脚本](scripts/run_release_soak.sh)核对进程退出和资源回收，单独记录 RSS。
 
-[开发版验证记录](ROADMAP_VALIDATION.md)列出固定轨迹的 DashMap 对照、Tokio 关闭诊断的开销、加权命中率和低配 Linux 实测。`advanced` 关闭采集时，Tokio 点操作通过共享路由标记判断是否需要采样。开启 TRACE 日志和开启锁采集是两个独立开关。
+[性能验证记录](ROADMAP_VALIDATION.md)列出固定轨迹的 DashMap 对照、Tokio 关闭诊断的开销、加权命中率和低配 Linux 实测。`advanced` 关闭采集时，Tokio 点操作通过共享路由标记判断是否需要采样。开启 TRACE 日志和开启锁采集是两个独立开关。
 
 [独立对照项目](compare/README.md)隔离竞品依赖。工作负载、比较口径和验收目标见[已确认的方案](docs/ROADMAP-2.6-2.9.md)。
 

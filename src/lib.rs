@@ -54,8 +54,9 @@ Consistency Model
 
 Thread / Task Safety
 ---------------------
-- Each shard guarded by a single RwLock (Std or Tokio).
-- A routing guard pins the shard directory for each operation.
+- Each shard uses a parking_lot or Tokio read/write lock.
+- Routed operations pin the layout. Direct Linux point operations recheck the layout
+  under the shard lock before accessing the table.
 - Multiple shard locks follow active-before-previous generation order, with ascending
   indices for transactions. Callbacks under shard locks must not reenter the
   map. Eviction notifications run after those locks are released.
