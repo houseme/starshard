@@ -1,6 +1,6 @@
 //! Rebalance configuration, progress, telemetry, and supervised worker handles.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -257,9 +257,9 @@ impl Progress {
 #[derive(Debug)]
 pub(crate) struct RebalanceTracker {
     state: Mutex<Progress>,
-    // One load decides whether point operations can bypass routing.
-    // Independent owners must not clear each other's bits.
-    routing_flags: AtomicU8,
+    // The top three bits disable direct access. The remaining bits hold
+    // the Linux point directory's active shard count (zero when disabled).
+    routing: AtomicU32,
     // Profiling must not serialize every shard acquisition on the tracker mutex.
     #[cfg(feature = "advanced")]
     pub(crate) generation: std::sync::atomic::AtomicU64,
@@ -268,35 +268,63 @@ pub(crate) struct RebalanceTracker {
     notified: tokio::sync::Notify,
 }
 impl RebalanceTracker {
-    pub(crate) const PUBLISHED: u8 = 1;
+    const LAYOUT_MASK: u32 = (1 << 29) - 1;
+    pub(crate) const PUBLISHED: u32 = 1 << 29;
     #[cfg(feature = "async")]
-    pub(crate) const PUBLISHING: u8 = 2;
+    pub(crate) const PUBLISHING: u32 = 1 << 30;
     #[cfg(feature = "advanced")]
-    pub(crate) const PROFILING: u8 = 4;
+    pub(crate) const PROFILING: u32 = 1 << 31;
 
-    pub(crate) fn set_flag(&self, mask: u8, enabled: bool) {
+    pub(crate) fn set_flag(&self, mask: u32, enabled: bool) {
+        debug_assert_eq!(mask & Self::LAYOUT_MASK, 0);
         if enabled {
-            self.routing_flags.fetch_or(mask, Ordering::Release);
+            self.routing.fetch_or(mask, Ordering::Release);
         } else {
-            self.routing_flags.fetch_and(!mask, Ordering::Release);
+            self.routing.fetch_and(!mask, Ordering::Release);
+        }
+    }
+
+    // Routed callers all see the same count. Only exclusive routing may
+    // change it, and must first retire the preceding layout. Keep concurrent
+    // changes to profiling and explicit publication intact.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remember_layout(&self, count: usize) {
+        const { assert!(crate::MAX_SHARDS <= Self::LAYOUT_MASK as usize) };
+        let old = self.routing.fetch_or(count as u32, Ordering::Release) & Self::LAYOUT_MASK;
+        debug_assert!(old == 0 || old as usize == count);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_layout(&self) -> bool {
+        self.routing.fetch_and(!Self::LAYOUT_MASK, Ordering::AcqRel) & Self::LAYOUT_MASK != 0
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn point_layout(&self) -> usize {
+        let state = self.routing.load(Ordering::Acquire);
+        if state <= Self::LAYOUT_MASK {
+            state as usize
+        } else {
+            0
         }
     }
 
     #[inline]
     pub(crate) fn plain(&self) -> bool {
-        self.routing_flags.load(Ordering::Acquire) == 0
+        self.routing.load(Ordering::Acquire) <= Self::LAYOUT_MASK
     }
 
     #[cfg(feature = "advanced")]
     #[inline]
     pub(crate) fn profiling(&self) -> bool {
-        self.routing_flags.load(Ordering::Acquire) & Self::PROFILING != 0
+        self.routing.load(Ordering::Acquire) & Self::PROFILING != 0
     }
 
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(Progress::default()),
-            routing_flags: AtomicU8::new(0),
+            routing: AtomicU32::new(0),
             #[cfg(feature = "advanced")]
             generation: std::sync::atomic::AtomicU64::new(0),
             changed: Condvar::new(),
@@ -907,6 +935,34 @@ where
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn layout_publication_and_retirement_preserve_independent_routing_flags() {
+        let tracker = RebalanceTracker::new();
+        assert_eq!(tracker.point_layout(), 0);
+        tracker.remember_layout(crate::MAX_SHARDS);
+        tracker.remember_layout(crate::MAX_SHARDS);
+        assert!(tracker.plain());
+        assert_eq!(tracker.point_layout(), crate::MAX_SHARDS);
+        tracker.set_flag(RebalanceTracker::PUBLISHED, true);
+        assert_eq!(tracker.point_layout(), 0);
+        assert!(tracker.retire_layout());
+        assert!(!tracker.retire_layout());
+        assert!(!tracker.plain());
+        tracker.remember_layout(17);
+        assert_eq!(tracker.point_layout(), 0);
+        tracker.set_flag(RebalanceTracker::PUBLISHED, false);
+        assert_eq!(tracker.point_layout(), 17);
+        #[cfg(feature = "advanced")]
+        {
+            tracker.set_flag(RebalanceTracker::PROFILING, true);
+            assert!(tracker.retire_layout());
+            assert!(tracker.profiling());
+            tracker.set_flag(RebalanceTracker::PROFILING, false);
+            assert_eq!(tracker.point_layout(), 0);
+        }
+    }
 
     #[test]
     fn concurrent_status_reads_never_mix_migration_generations() {

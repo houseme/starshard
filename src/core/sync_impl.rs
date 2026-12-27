@@ -642,14 +642,12 @@ where
             direct: (0..self.shard_count().min(DEFAULT_SHARDS))
                 .map(|_| std::sync::OnceLock::new())
                 .collect(),
-            #[cfg(target_os = "linux")]
-            layout: AtomicUsize::new(0),
         });
         #[cfg(target_os = "linux")]
         if let Some(slot) = points.direct.get(index)
             && Arc::ptr_eq(slot.get_or_init(|| shard.clone()), shard)
         {
-            points.layout.store(self.shard_count(), Ordering::Release);
+            self.rebalance_tracker.remember_layout(self.shard_count());
             return;
         }
         let stripes = &points.stripes;
@@ -674,7 +672,7 @@ where
     fn invalidate_points(&self) {
         if let Some(points) = self.points.get() {
             #[cfg(target_os = "linux")]
-            if points.layout.swap(0, Ordering::AcqRel) != 0 {
+            if self.rebalance_tracker.retire_layout() {
                 for shard in points.direct.iter().filter_map(|slot| slot.get()) {
                     drop(helpers::recover(shard.write(), "point_drain"));
                 }
@@ -726,11 +724,8 @@ where
     #[cfg(target_os = "linux")]
     #[inline(always)]
     fn direct_point(&self, hash: u64) -> Option<types::DirectPoint<'_, K, V, S>> {
-        if !self.rebalance_tracker.plain() {
-            return None;
-        }
+        let count = self.rebalance_tracker.point_layout();
         let points = self.points.get()?;
-        let count = points.layout.load(Ordering::Acquire);
         if count == 0 {
             return None;
         }
@@ -823,11 +818,11 @@ where
     #[inline]
     pub fn insert(&self, key: K, value: V) -> Option<V> {
         let hash = self.hasher.hash_one(&key);
-        let mut previous = None;
         #[cfg(target_os = "linux")]
         if let Some((points, count, shard)) = self.direct_point(hash) {
+            let mut previous = None;
             let mut data = helpers::recover(shard.write(), "point_insert");
-            if points.layout.load(Ordering::Acquire) == count
+            if self.rebalance_tracker.point_layout() == count
                 && !matches!(*data, ShardData::Detached)
             {
                 let writes = &points.stripes[POINT_WORKER.with(|&i| i)].writes;
@@ -835,6 +830,14 @@ where
                 return previous;
             }
         }
+        self.insert_striped(key, value, hash)
+    }
+
+    // Keep the second lock and its cleanup off the direct path.
+    #[cfg_attr(target_os = "linux", inline(never))]
+    #[cfg_attr(not(target_os = "linux"), inline)]
+    fn insert_striped(&self, key: K, value: V, hash: u64) -> Option<V> {
+        let mut previous = None;
         if let Some((pin, writes)) = self.point_directory()
             && let Some(slots) = pin.get()
             && let Some(shard) = slots[(hash % slots.len() as u64) as usize].get()
@@ -867,14 +870,24 @@ where
     {
         let hash = self.hasher.hash_one(key);
         #[cfg(target_os = "linux")]
-        if let Some((points, count, shard)) = self.direct_point(hash) {
+        if let Some((_, count, shard)) = self.direct_point(hash) {
             let data = helpers::recover(shard.read(), "point_read");
-            if points.layout.load(Ordering::Acquire) == count
+            if self.rebalance_tracker.point_layout() == count
                 && !matches!(*data, ShardData::Detached)
             {
                 return self.tracked_read(key, helpers::lookup(&data, key, hash), read);
             }
         }
+        self.read_striped(key, hash, read)
+    }
+
+    #[cfg_attr(target_os = "linux", inline(never))]
+    #[cfg_attr(not(target_os = "linux"), inline)]
+    fn read_striped<Q, R>(&self, key: &Q, hash: u64, read: impl FnOnce(&V) -> R) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         if let Some((pin, _)) = self.point_directory()
             && let Some(slots) = pin.get()
             && let Some(shard) = slots[helpers::slot(hash, slots.len())].get()

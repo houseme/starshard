@@ -380,6 +380,34 @@ async fn tokio_publication_and_profiling_can_be_toggled_independently() {
 }
 
 #[test]
+fn direct_layout_changes_do_not_clear_profiling_or_publication() {
+    let map = ShardedHashMap::new(3);
+    map.insert(0u64, 7);
+    let other = map.clone();
+    for count in [64, 17, 1, 3] {
+        map.enable_profiling(true);
+        assert_eq!(other.publish_read_directory(), 1);
+        other.enable_profiling(false);
+        assert!(map.release_read_directory());
+        assert_eq!(other.get(&0), Some(7));
+
+        map.enable_profiling(true);
+        other.start_rebalance_online(count).unwrap();
+        other.advance_rebalance(64);
+        map.reset_lock_profiles();
+        assert_eq!(other.get(&0), Some(7));
+        assert!(
+            map.lock_profile_details()
+                .iter()
+                .any(|row| { row.target == LockTarget::Routing && row.access == LockAccess::Read })
+        );
+        other.enable_profiling(false);
+        assert_eq!(map.insert(0, 7), Some(7));
+        assert_eq!(map.shard_count(), count);
+    }
+}
+
+#[test]
 fn grouped_waits_account_for_each_sample_once_and_reset() {
     let map = ShardedHashMap::new(64);
     map.enable_profiling(true);

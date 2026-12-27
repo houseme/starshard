@@ -190,8 +190,6 @@ pub(crate) struct PointIndex<K, V, S> {
     // change only while routing is exclusive and layout is zero.
     #[cfg(target_os = "linux")]
     pub(super) direct: Box<[std::sync::OnceLock<StdShard<K, V, S>>]>,
-    #[cfg(target_os = "linux")]
-    pub(super) layout: AtomicUsize,
 }
 #[cfg(target_os = "linux")]
 pub(super) type DirectPoint<'a, K, V, S> = (&'a PointIndex<K, V, S>, usize, &'a StdShard<K, V, S>);
@@ -309,12 +307,12 @@ mod point_stripe_tests {
         let handle = points.direct[0].get().unwrap();
         let view = map.snapshot_view();
         map.start_rebalance_online(5).unwrap();
-        assert_eq!(points.layout.load(Ordering::Acquire), 0);
+        assert_eq!(map.rebalance_tracker.point_layout(), 0);
         assert!(matches!(*handle.read().unwrap(), ShardData::Detached));
         assert_eq!(*map.get(&0).unwrap(), 7);
         map.advance_rebalance(3);
         assert_eq!(*map.insert(0, Arc::new(8)).unwrap(), 7);
-        assert_eq!(points.layout.load(Ordering::Acquire), 5);
+        assert_eq!(map.rebalance_tracker.point_layout(), 5);
         assert_eq!(**handle.read().unwrap().get(&0).unwrap(), 8);
         assert_eq!(**view.get(&0).unwrap(), 7);
         drop(view);
@@ -324,7 +322,7 @@ mod point_stripe_tests {
         // only find the current table behind the original handle.
         map.rebalance_to(3, Default::default()).unwrap();
         assert_eq!(*map.insert(0, Arc::new(9)).unwrap(), 8);
-        assert_eq!(points.layout.load(Ordering::Acquire), 3);
+        assert_eq!(map.rebalance_tracker.point_layout(), 3);
         assert_eq!(**handle.read().unwrap().get(&0).unwrap(), 9);
         let last = Arc::downgrade(&map.get(&0).unwrap());
         map.clear();
