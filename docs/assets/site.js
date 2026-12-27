@@ -2,8 +2,8 @@ const params = new URLSearchParams(location.search);
 const english = params.get('lang') !== 'zh';
 if (!english) {
   document.documentElement.lang = 'zh-CN';
-  document.title = 'Starshard — Rust 并发哈希表';
-  document.querySelector('meta[name=description]').content = 'Starshard 是支持同步和 Tokio 异步操作的 Rust 并发哈希表，提供按需分片、原子更新和一致性快照。';
+  document.title = 'Starshard 3.0.0 — Rust 并发哈希表';
+  document.querySelector('meta[name=description]').content = 'Starshard 3.0.0 是支持同步和 Tokio 异步操作的 Rust 并发哈希表，提供在线迁移、过期缓存和可选本地持久化。';
 }
 
 async function showStableRelease() {
@@ -13,9 +13,9 @@ async function showStableRelease() {
   const version = data.crate?.max_stable_version;
   if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) return;
 
-  const link = document.querySelector('.version');
+  const link = document.querySelector('#stable-release');
   link.href = `https://github.com/houseme/starshard/blob/${version}/CHANGELOG.md`;
-  link.textContent = `v${version} ${english ? 'Release notes' : '版本说明'} ›`;
+  link.textContent = `v${version} ${english ? 'stable' : '稳定版'} ›`;
 }
 
 showStableRelease().catch(() => {

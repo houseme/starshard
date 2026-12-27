@@ -21,7 +21,7 @@ header { border-bottom: 1px solid var(--line) }
 .bar { height: 80px; justify-content: space-between; position: relative }
 .brand { gap: 10px; font-size: 23px; font-weight: 700; letter-spacing: -.8px }
 nav, .tools, footer { color: #c5c4c7; font-weight: 500; font-size: 15px }
-nav { gap: 36px; position: absolute; left: 50%; transform: translateX(-50%); white-space: nowrap }
+nav { gap: clamp(16px, 2.1vw, 30px); position: absolute; left: 50%; transform: translateX(-50%); white-space: nowrap }
 .tools a { gap: 8px }
 .github { margin-left: 22px; padding-left: 22px; border-left: 1px solid var(--line); color: white }
 .github svg { width: 22px; height: 22px }
@@ -30,6 +30,9 @@ main { overflow: clip; background: radial-gradient(ellipse 44% 400px at 73% 305p
 .hero { display: flex; align-items: center; position: relative; min-height: clamp(510px, 45vw, 625px) }
 .intro { width: 48%; z-index: 1; padding: 60px 0 }
 .art { position: absolute; width: 64%; right: -7%; height: auto; pointer-events: none }
+.releases { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center }
+#stable-release { font-size: 13px; color: #c5c4c7 }
+#stable-release:hover { color: var(--orange) }
 .version { display: inline-flex; align-items: center; gap: 10px; background: #ff69200c; color: #ff9769; border: 1px solid #ff743e4d; padding: 4px 13px; border-radius: 22px; font-size: 13px }
 .version::before { content: ''; background: var(--orange); width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 10px #ff6326 }
 h1 { font-size: clamp(68px,7.6vw,104px); letter-spacing: -.045em; line-height: 1.12; margin: 19px 0 12px -.04em }
@@ -75,6 +78,7 @@ small { margin-right: auto }
   .intro { width: 100%; padding: 52px 0 0 }
   h1 { font-size: clamp(49px,16vw,86px) }
   .intro p { margin-inline: auto }
+  .releases { justify-content: center }
   .actions { justify-content: center; margin-top: 24px; gap: 10px }
   .art { position: static; width: min(115%,580px); margin: 0 -8%; align-self: center }
   main { background-position: 0 220px; background-repeat: no-repeat }
@@ -131,7 +135,7 @@ details .panel + .panel { margin-top: 0 }
 @media(max-height:600px) { .guide aside { position: static } }
 @media(max-width:850px) {
   .bar { flex-wrap: wrap; height: auto; padding: 18px 0 12px; row-gap: 16px }
-  nav { display: flex; order: 3; position: static; transform: none; width: 100%; justify-content: space-between; gap: 4px; font-size: clamp(12px,3.4vw,15px) }
+  nav { display: flex; order: 3; position: static; transform: none; width: 100%; justify-content: center; gap: 6px 14px; flex-wrap: wrap; font-size: clamp(13px,3.4vw,15px) }
   .guide { display: block; padding: 40px 0 }
   .guide aside { position: static; margin-bottom: 34px }
   .topics { grid-template-columns: 1fr 1fr; gap: 8px }
@@ -142,3 +146,10 @@ details .panel + .panel { margin-top: 0 }
 }
 .back { display: none }
 @media(max-width:850px) { .back { display: block; float: right } }
+
+.upgrade { padding: 20px 24px; margin-bottom: 30px; background: #ff743e0c; border: 1px solid #ff743e38; border-radius: 12px }
+.upgrade h4 { margin: 0; font-size: 18px }
+.upgrade p { margin: 6px 0 12px; color: #d0ced1 }
+.upgrade code, .upgrade a, .history { color: #ffab86 }
+.upgrade a:hover, .history:hover { text-decoration: underline }
+.history { display: inline-block; margin-top: 26px }

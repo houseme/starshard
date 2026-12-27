@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="Starshard is a concurrent hash map for Rust with sync and Tokio APIs, on-demand shards, atomic updates, and consistent snapshots.">
-  <title>Starshard — Concurrent hash map for Rust</title>
+  <meta name="description" content="Starshard 3.0.0 is a concurrent hash map for Rust with sync and Tokio APIs, online resizing, expiring caches and optional local persistence.">
+  <title>Starshard 3.0.0 — Concurrent hash map for Rust</title>
   <link rel="icon" href="assets/mark.svg">
   <link rel="stylesheet" href="assets/style.css">
   <script src="assets/site.js" defer></script>
@@ -24,6 +24,7 @@
         <a href="#start"><span>快速开始</span><span lang="en">Quickstart</span></a>
         <a href="#guide"><span>使用指南</span><span lang="en">Guide</span></a>
         <a href="https://docs.rs/starshard/"><span>API 文档</span><span lang="en">API docs</span> ↗</a>
+        <a href="#changelog"><span>更新日志</span><span lang="en">Changelog</span></a>
       </nav>
       <div class="tools">
         <a id="language" href="?lang=zh"><svg><use href="#globe"/></svg><span>English</span><span lang="en">中文</span></a>
@@ -37,10 +38,13 @@
   <main id="home">
     <section class="hero wrap">
       <div class="intro">
-        <a class="version" href="https://crates.io/crates/starshard"><span>最新稳定版</span><span lang="en">Latest stable release</span> ›</a>
+        <div class="releases">
+          <a class="version" href="#changelog"><span>3.0.0 更新日志</span><span lang="en">What’s new in 3.0.0</span> ›</a>
+          <a id="stable-release" href="https://crates.io/crates/starshard"><span>查看稳定版</span><span lang="en">Latest stable release</span> ↗</a>
+        </div>
         <h1>Starshard</h1>
         <h2><span>面向 Rust 的并发哈希表</span><span lang="en">Concurrent hash map for Rust</span></h2>
-        <p><span>支持同步和 Tokio 异步操作。按需分配分片，原子更新单个键，在线调整分片数量时也能获取一致性快照。</span><span lang="en">Use sync or Tokio APIs to update keys atomically. Allocate shards on demand and take consistent snapshots, even while resizing.</span></p>
+        <p><span>用同步或 Tokio 接口原子更新键值，在线扩缩容时也能读取一致快照。3.0 支持合并同键回源、按键过期和可选的本地持久化。</span><span lang="en">Update keys atomically and take consistent snapshots during a resize. Use sync or Tokio APIs to coalesce cache misses, expire individual keys and recover data from disk.</span></p>
         <div class="actions">
           <a class="primary" href="#start"><span>快速开始</span><span lang="en">Get started</span><svg><use href="#arrow"/></svg></a>
           <a href="https://docs.rs/starshard/"><svg><use href="#book"/></svg><span>查看文档</span><span lang="en">Read docs</span></a>
@@ -77,8 +81,8 @@
       <div class="examples">
         <div class="panel">
           <div class="label">Terminal<button class="copy"><svg><use href="#copy"/></svg></button></div>
-          <pre>cargo add starshard</pre>
-          <pre hidden>cargo add starshard --features async
+          <pre>cargo add starshard@3.0.0</pre>
+          <pre hidden>cargo add starshard@3.0.0 --features async
 cargo add tokio --features macros,rt</pre>
         </div>
         <div class="panel">
@@ -88,8 +92,8 @@ cargo add tokio --features macros,rt</pre>
 <i>fn</i> main() {
     let map = ShardedHashMap::new(64);
     map.insert("requests", 0_u64);
-    map.compute_if_present(&amp;"requests", |n| Some(*n + 1));
-    assert_eq!(map.get(&amp;"requests"), Some(1));
+    map.update_with(&amp;"requests", |n| *n += 1);
+    assert_eq!(map.try_get(&amp;"requests"), Ok(Some(1)));
 }</pre>
           <pre hidden><i>use</i> starshard::AsyncShardedHashMap;
 
@@ -117,7 +121,7 @@ cargo add tokio --features macros,rt</pre>
           <a href="#cache"><small>05</small><span>容量与淘汰</span><span lang="en">Cache eviction</span></a>
           <a href="#consistency"><small>06</small><span>事务与复制</span><span lang="en">Transactions</span></a>
           <a href="#measure"><small>07</small><span>性能排查</span><span lang="en">Performance</span></a>
-          <a href="#development"><small>08</small><span>开发版能力</span><span lang="en">Development</span></a>
+          <a href="#changelog"><small>08</small><span>更新日志</span><span lang="en">Changelog</span></a>
         </div>
       </aside>
       <div class="chapters">
@@ -133,8 +137,10 @@ cargo add tokio --features macros,rt</pre>
             <dd><span>启用容量淘汰、后台维护、操作统计和 <code>drain</code>。运行异步维护任务时需要启用 Tokio 时间驱动。</span><span lang="en">Enable eviction, maintenance workers, operation metrics and <code>drain</code>. Async maintenance needs a Tokio runtime with time enabled.</span></dd>
             <dt><span>serde</span><span lang="en">serde</span></dt>
             <dd><span>同步表序列化后包含 <code>shard_count</code> 和 <code>entries</code>。快照视图输出键值对数组。接收端应按对应结构解析。</span><span lang="en">A serialized sync map contains <code>shard_count</code> and <code>entries</code>. A snapshot view produces an array of pairs. Match the reader to the chosen format.</span></dd>
-            <dt><span>advanced / full</span><span lang="en">advanced / full</span></dt>
-            <dd><span><code>advanced</code> 提供条件交换、事务和版本快照。再开启 <code>async</code> 可用复制写入。<code>full</code> 启用本节所有功能。</span><span lang="en"><code>advanced</code> adds compare-and-swap, transactions and versioned snapshots. Add <code>async</code> for replicated writes. <code>full</code> includes every feature in this section.</span></dd>
+            <dt>advanced</dt>
+            <dd><span>启用条件交换、事务、版本快照、锁分析和扩缩容建议。再开启 <code>async</code> 可用复制写入。</span><span lang="en">Enable compare-and-swap, transactions, versioned snapshots, lock profiling and resize advice. Add <code>async</code> for replicated writes.</span></dd>
+            <dt>persistence / full</dt>
+            <dd><span><code>persistence</code> 提供本地检查点、顺序日志和恢复，自动开启 <code>serde</code>。3.0 的 <code>full</code> 包含以上全部功能。</span><span lang="en"><code>persistence</code> adds local checkpoints, an ordered log and recovery. It enables <code>serde</code>. In 3.0, <code>full</code> includes all these features.</span></dd>
           </dl>
 
         </section>
@@ -193,7 +199,9 @@ fn main() {
     map.insert(1, String::from("draft"));
     let before = map.snapshot_view();
     map.insert(1, String::from("ready"));
-    assert_eq!(before.iter().next().unwrap().1, "draft");
+    let after = map.snapshot_view();
+    assert_eq!(before.get(&amp;1).unwrap(), "draft");
+    assert_eq!(before.diff(&amp;after).count(), 1);
     assert_eq!(map.get(&amp;1).as_deref(), Some("ready"));
     drop(before);
 }</pre>
@@ -215,20 +223,18 @@ fn main() {
               <summary><span>从 8 个分片迁移到 32 个</span><span lang="en">Move from 8 shards to 32</span></summary>
               <div class="panel">
                 <div class="label">src/main.rs<button class="copy"><svg><use href="#copy"/></svg></button></div>
-                <pre>use starshard::{RebalanceOptions, ShardedHashMap};
+                <pre>use starshard::{RebalanceMode, RebalanceOptions, ShardedHashMap};
 
 fn main() {
     let map = ShardedHashMap::new(8);
     map.batch_insert((0..1000).map(|k| (k, k)));
-    map.start_rebalance_online(32).unwrap();
     let options = RebalanceOptions {
         batch_size: 64,
         max_pause_ns: 100_000,
         ..Default::default()
     };
-    while map.rebalance_status().state == "migrating" {
-        map.advance_rebalance_with_options(&amp;options);
-    }
+    map.rebalance_to_with_mode(32, options, RebalanceMode::Shared)
+        .unwrap();
     assert_eq!(map.shard_count(), 32);
     assert_eq!(map.len(), 1000);
     assert_eq!(map.get(&amp;42), Some(42));
@@ -251,7 +257,7 @@ fn main() {
               <summary><span>验证 FIFO 淘汰顺序</span><span lang="en">Verify FIFO eviction</span></summary>
               <div class="panel">
                 <div class="label">Terminal<button class="copy"><svg><use href="#copy"/></svg></button></div>
-                <pre>cargo add starshard --features lifecycle</pre>
+                <pre>cargo add starshard@3.0.0 --features lifecycle</pre>
               </div>
               <div class="panel">
                 <div class="label">src/main.rs<button class="copy"><svg><use href="#copy"/></svg></button></div>
@@ -292,7 +298,7 @@ fn main() {
               <summary><span>提交两个键并执行条件更新</span><span lang="en">Commit two keys and update one conditionally</span></summary>
               <div class="panel">
                 <div class="label">Terminal<button class="copy"><svg><use href="#copy"/></svg></button></div>
-                <pre>cargo add starshard --features advanced</pre>
+                <pre>cargo add starshard@3.0.0 --features advanced</pre>
               </div>
               <div class="panel">
                 <div class="label">src/main.rs<button class="copy"><svg><use href="#copy"/></svg></button></div>
@@ -331,12 +337,19 @@ cargo bench --locked --all-features --bench bench_main -- snapshot_rebuild</pre>
               </div>
             </details>
         </section>
-        <section id="development">
-          <div class="eyebrow"><a class="back" href="#guide"><span>目录 ↑</span><span lang="en">Contents ↑</span></a>08 / <span>开发版能力</span><span lang="en">Development</span></div>
-          <h3><span>开发版功能与使用边界</span><span lang="en">Features in the development checkout</span></h3>
+        <section id="changelog">
+          <div class="eyebrow" id="development"><a class="back" href="#guide"><span>目录 ↑</span><span lang="en">Contents ↑</span></a>08 / <span>更新日志</span><span lang="en">Changelog</span></div>
+          <h3><span>3.0.0 版本更新</span><span lang="en">What’s new in 3.0.0</span></h3>
+          <div class="upgrade">
+            <h4><span>从 2.5 升级</span><span lang="en">Upgrading from 2.5</span></h4>
+            <p><span>将 Cargo.toml 的依赖改成 <code>starshard = "3.0.0"</code>。默认仍只启用 Rayon。使用 <code>full</code> 的项目会额外启用本地持久化。同步表的 Serde 格式不变，遍历顺序可能变化。</span><span lang="en">Set <code>starshard = "3.0.0"</code> in Cargo.toml. Rayon remains the only default feature. The <code>full</code> feature now includes local persistence. The sync map keeps its Serde format, but iteration order may change.</span></p>
+            <a href="https://github.com/houseme/starshard/blob/main/CHANGELOG.md#300---2026-12-27"><span>查看完整更新日志</span><span lang="en">Full release notes</span> ↗</a>
+          </div>
           <dl>
-            <dt><span>使用本地源码</span><span lang="en">Use a local checkout</span></dt>
-            <dd><span>以下 API 基于开发分支，可能尚未发布到稳定版。请在 Cargo.toml 中通过本地 <code>path</code> 引入对应源码，并按需开启功能。</span><span lang="en">These APIs may be ahead of the latest stable release. Use a local <code>path</code> dependency in Cargo.toml and enable the relevant features.</span></dd>
+            <dt><span>原地更新与批处理</span><span lang="en">In-place updates</span></dt>
+            <dd><span>用 <code>update_with</code> 原地修改值。<code>try_entry</code> 在一次加锁中决定保留、写入或删除。批量投影和更新可使用借用键。</span><span lang="en">Edit values with <code>update_with</code>. Use <code>try_entry</code> to keep, set or remove an entry under one lock. Batch projections and updates accept borrowed keys.</span></dd>
+            <dt><span>快照与迁移</span><span lang="en">Snapshots and resizing</span></dt>
+            <dd><span>通过 <code>SnapshotView::diff</code> 找出两份视图之间的增删改。用 <code>RebalanceMode::Shared</code> 在线搬迁，分开观察路由等待和独占暂停。</span><span lang="en">Use <code>SnapshotView::diff</code> to find added, removed and updated entries. Resize with <code>RebalanceMode::Shared</code> and track routing waits separately from exclusive pauses.</span></dd>
             <dt><span>即时访问</span><span lang="en">Immediate access</span></dt>
             <dd><span><code>try_get</code> 返回 <code>Ok(None)</code> 表示键缺失，<code>Err(WouldBlock)</code> 表示锁忙。锁忙时可退避重试。<code>try_insert</code> 竞争失败会归还键和值。Tokio 的超时预算覆盖锁等待，无法中断同步回调。</span><span lang="en"><code>try_get</code> returns <code>Ok(None)</code> for a miss and <code>Err(WouldBlock)</code> for contention. Back off on contention. A busy <code>try_insert</code> returns the key and value. Tokio timeouts cover lock waits and cannot interrupt synchronous callbacks.</span></dd>
             <dt><span>合并回源请求</span><span lang="en">Coalesce cache misses</span></dt>
@@ -347,8 +360,10 @@ cargo bench --locked --all-features --bench bench_main -- snapshot_rebuild</pre>
             <dd><span>用 <code>advanced</code> 临时启用锁计时，查看 <code>lock_wait_breakdown()</code> 后关闭采样。应用定期调用 <code>AutoScaler::tick</code>，默认只给建议。启用自动迁移前预留复制空间。</span><span lang="en">Use <code>advanced</code> to enable lock timing briefly. Inspect <code>lock_wait_breakdown()</code> and disable sampling. Drive <code>AutoScaler::tick</code> from your application. It advises by default. Reserve copy headroom before enabling workers.</span></dd>
             <dt><span>本地持久化</span><span lang="en">Local durability</span></dt>
             <dd><span>启用 <code>persistence</code>，为阻塞式 <code>DurableMap</code> 提供独占的可信目录。写入结果不明确时停止写入，重新打开并核对序列号。增量检查点备份需暂停写入，复制包括 <code>.part</code> 文件在内的完整目录。</span><span lang="en">Enable <code>persistence</code> and give the blocking <code>DurableMap</code> a dedicated trusted directory. After an ambiguous write, stop writing, reopen and check the sequence. For incremental checkpoint backups, pause writers and copy the entire directory including <code>.part</code> files.</span></dd>
+            <dt><span>行为修复</span><span lang="en">Behavior fixes</span></dt>
+            <dd><span><code>remove_entry</code> 返回实际存储的键。迁移取消后，进度会保留已经提交的部分。</span><span lang="en"><code>remove_entry</code> returns the stored key. Migration progress includes work committed before cancellation.</span></dd>
           </dl>
-
+          <a class="history" href="https://github.com/houseme/starshard/blob/2.5.0/CHANGELOG.md"><span>2.5.0 及更早版本</span><span lang="en">2.5.0 and earlier releases</span> ↗</a>
         </section>
       </div>
     </section>
