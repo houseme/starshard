@@ -670,3 +670,159 @@ fn checkpoint_spans_many_buffers_and_replay_starts_at_first_mutation() -> io::Re
     assert!(matches!(Store::open(&dir.0), Err(e) if e.kind()==ErrorKind::InvalidData));
     Ok(())
 }
+
+#[test]
+fn incremental_rewrites_only_touched_tables_and_preserves_the_wal() -> io::Result<()> {
+    let dir = Directory::new();
+    let mut store = Store::create(&dir.0, 8)?;
+    store
+        .commit_batch((0..256).map(|k| starshard::persistence::Change::Insert(k, k.to_string())))?;
+    let base = store.checkpoint_incremental()?;
+    assert_eq!((base.written, base.reused), (8, 0));
+    let old = store.snapshot()?.1;
+    store.insert(1, "updated".into())?;
+    let delta = store.checkpoint_incremental()?;
+    assert_eq!((delta.written, delta.reused), (1, 7));
+    assert_eq!(old.get(&1).unwrap(), "1");
+    store.remove(&15)?;
+    drop(store);
+    let mut store = Store::open_at_least(&dir.0, 258)?;
+    assert_eq!(store.get(&1)?.as_deref(), Some("updated"));
+    assert!(store.get(&15)?.is_none());
+    let delta = store.checkpoint_incremental()?;
+    assert_eq!((delta.written, delta.reused), (1, 7));
+    store.checkpoint()?;
+    assert!(fs::read_to_string(dir.log())?.starts_with("{\"format\":1,"));
+    drop(store);
+    let mut restored = Store::open(&dir.0)?;
+    restored.clear()?;
+    assert_eq!(restored.checkpoint_incremental()?.written, 0);
+    drop(restored);
+    assert_eq!(Store::open_at_least(&dir.0, 259)?.snapshot()?.1.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn failed_incremental_publication_leaves_readable_history_and_corruption_fails_closed()
+-> io::Result<()> {
+    let dir = Directory::new();
+    let mut store = Store::create(&dir.0, 4)?;
+    store.insert(1, "base".into())?;
+    store.checkpoint_incremental()?;
+    store.insert(1, "wal".into())?;
+    let before = fs::read(dir.log())?;
+    fs::create_dir(dir.0.join("starshard.new"))?;
+    assert!(store.checkpoint_incremental().is_err());
+    assert_eq!(fs::read(dir.log())?, before);
+    drop(store);
+    let reopened = Store::open(&dir.0)?;
+    assert_eq!(reopened.get(&1)?.as_deref(), Some("wal"));
+    drop(reopened);
+    let path = fs::read_dir(&dir.0)?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|s| s == "part"))
+        .unwrap();
+    fs::write(&path, b"truncated")?;
+    assert!(Store::open(&dir.0).is_err());
+    assert!(Store::repair_incomplete_tail(&dir.0).is_err());
+    assert_eq!(fs::read(dir.log())?, before);
+    Ok(())
+}
+
+#[test]
+fn automatic_group_commit_acknowledges_exact_sequences_and_drains_on_finish() -> io::Result<()> {
+    use starshard::persistence::Change;
+    let dir = Directory::new();
+    let store = Store::create(&dir.0, 8)?;
+    let writer = store.into_group_commit(8, std::time::Duration::from_millis(40))?;
+    let tickets = (0..8)
+        .map(|i| writer.submit(Change::Insert(i, i.to_string())))
+        .collect::<io::Result<Vec<_>>>()?;
+    for (i, ticket) in tickets.into_iter().enumerate() {
+        let ack = ticket.wait()?;
+        assert_eq!(ack.sequence, i as u64 + 1);
+        assert_eq!(ack.group_end, 8);
+    }
+    let last = writer.submit(Change::Remove(2))?;
+    let store = writer.finish()?;
+    assert_eq!(last.wait()?.sequence, 9);
+    assert_eq!(store.sequence()?, 9);
+    drop(store);
+    let reopened = Store::open_at_least(&dir.0, 9)?;
+    assert!(reopened.get(&2)?.is_none());
+    assert_eq!(reopened.get(&1)?.as_deref(), Some("1"));
+    Ok(())
+}
+
+#[test]
+fn automatic_compaction_preserves_incremental_mode_across_reopen() -> io::Result<()> {
+    let dir = Directory::new();
+    let mut store = Store::create(&dir.0, 8)?;
+    store.insert(1, "a".into())?;
+    let limit = store.log_bytes()?;
+    store.checkpoint_incremental()?;
+    store.insert(2, "b".into())?;
+    drop(store);
+    let mut store = Store::open(&dir.0)?;
+    store.set_log_limit(Some(limit))?;
+    store.insert(3, "c".into())?;
+    drop(store);
+    assert!(fs::read_to_string(dir.log())?.starts_with("{\"format\":2,"));
+    let store = Store::open_at_least(&dir.0, 3)?;
+    assert_eq!(store.snapshot()?.1.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn group_rejection_retains_sequence_and_allows_a_later_batch() -> io::Result<()> {
+    use starshard::persistence::Change;
+    let dir = Directory::new();
+    let mut store = Store::create(&dir.0, 2)?;
+    store.insert(1, "one".into())?;
+    store.set_log_limit(Some(store.log_bytes()?))?;
+    let writer = store.into_group_commit(2, std::time::Duration::from_millis(50))?;
+    let first = writer.submit(Change::Insert(2, "two".into()))?;
+    let second = writer.submit(Change::Insert(3, "three".repeat(100)))?;
+    assert_eq!(first.wait().unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(second.wait().unwrap_err().kind(), ErrorKind::InvalidInput);
+    let ticket = writer.submit(Change::Remove(1))?;
+    let store = writer.finish()?;
+    assert_eq!(ticket.wait()?.sequence, 2);
+    assert!(store.snapshot()?.1.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn concurrent_submitters_receive_distinct_recoverable_sequences() -> io::Result<()> {
+    use starshard::persistence::Change;
+    use std::sync::Arc;
+    let dir = Directory::new();
+    let writer = Arc::new(
+        Store::create(&dir.0, 8)?.into_group_commit(16, std::time::Duration::from_millis(2))?,
+    );
+    let mut workers = Vec::new();
+    for key in 0..64 {
+        let writer = writer.clone();
+        workers.push(tokio::spawn(async move {
+            writer
+                .commit_async(Change::Insert(key, key.to_string()))
+                .await
+        }));
+    }
+    let mut seq = Vec::new();
+    for worker in workers {
+        let ack = worker.await.unwrap()?;
+        assert!(ack.sequence <= ack.group_end);
+        seq.push(ack.sequence);
+    }
+    seq.sort_unstable();
+    assert!(seq.into_iter().eq(1..=64));
+    let last = writer.submit(Change::Remove(0))?;
+    let store = Arc::into_inner(writer).unwrap().finish()?;
+    assert_eq!(last.wait_async().await?.sequence, 65);
+    drop(store);
+    assert_eq!(Store::open_at_least(&dir.0, 65)?.snapshot()?.1.len(), 63);
+    Ok(())
+}
