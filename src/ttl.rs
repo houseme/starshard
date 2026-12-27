@@ -21,17 +21,21 @@
 //! # Ok::<(), starshard::ttl::DeadlineOverflow>(())
 //! ```
 
+use crate::core::types::{ShardTable, TableHasher, table_hash};
 use crate::core::{capped_shard_count, std_read_guard, std_write_guard};
 use crate::{EvictionError, EvictionOptions};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, hash_map::RawEntryMut};
 mod capacity;
-use capacity::{History, Listener, Removals};
-pub use capacity::{RemovalCause, TtlStats};
+mod index;
+use capacity::{Access, Listener, Removals, Write};
+pub use capacity::{RemovalCause, TtlMetadata, TtlStats};
+use index::{Index, Sketch, Usage};
 use rustc_hash::FxBuildHasher;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Adding a TTL to the current time would exceed the platform's Instant range.
@@ -63,30 +67,35 @@ pub struct TtlSnapshot<K, V> {
 // The mutation sequence breaks ties when many entries have identical deadlines.
 type Event = (Instant, u64);
 
+type RetiredRecord<K, V> = (Arc<K>, Record<V>);
+
 struct Record<V> {
     event: Event,
     value: V,
 }
 
-struct Bucket<K, V> {
-    entries: HashMap<Arc<K>, Record<V>, FxBuildHasher>,
+pub(crate) struct Bucket<K, V> {
+    entries: ShardTable<Arc<K>, Record<V>, FxBuildHasher>,
     deadlines: BTreeMap<Event, Arc<K>>,
-    history: Option<Box<History>>,
+    slot: usize,
 }
 
 impl<K, V> Default for Bucket<K, V> {
     fn default() -> Self {
         Self {
-            entries: HashMap::with_hasher(FxBuildHasher),
+            entries: HashMap::with_hasher(TableHasher(FxBuildHasher)),
             deadlines: BTreeMap::new(),
-            history: None,
+            slot: 0,
         }
     }
 }
 
 type SharedState<K, V, L> = Arc<State<K, V, L>>;
 
-struct State<K, V, L> {
+pub(crate) struct State<K, V, L> {
+    indexes: Box<[Mutex<Index>]>,
+    idle: Option<Duration>,
+    rejected: AtomicU64,
     options: Option<EvictionOptions<K, V>>,
     sequence: AtomicU64,
     listener: RwLock<Option<Listener<K, V>>>,
@@ -108,6 +117,9 @@ impl<K: Hash + Eq, V, L> State<K, V, L> {
         let count = capped_shard_count(shards, crate::MAX_SHARDS);
         Self {
             options: None,
+            indexes: Box::default(),
+            idle: None,
+            rejected: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             listener: RwLock::new(None),
             callback_panics: AtomicU64::new(0),
@@ -125,10 +137,15 @@ impl<K: Hash + Eq, V, L> State<K, V, L> {
         &self.slots[(FxBuildHasher.hash_one(key) % self.slots.len() as u64) as usize]
     }
 
-    fn global_limits(&self) -> bool {
-        self.options
-            .as_ref()
-            .is_some_and(|o| o.config().max_entries.is_some() || o.memory_budget().is_some())
+    fn index(&self, slot: usize) -> Option<MutexGuard<'_, Index>> {
+        if self.indexes.is_empty() {
+            return None;
+        }
+        Some(
+            self.indexes[slot % self.indexes.len()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     fn next_slot(&self) -> &L {
@@ -156,9 +173,15 @@ impl<K: Hash + Eq, V, L> State<K, V, L> {
 }
 
 impl<K: Eq + Hash, V> Bucket<K, V> {
-    fn get(&self, key: &K, now: Instant) -> Option<&V> {
+    fn record(&self, key: &K, hash: u64) -> Option<&Record<V>> {
         self.entries
-            .get(key)
+            .raw_entry()
+            .from_key_hashed_nocheck(table_hash(hash), key)
+            .map(|(_, record)| record)
+    }
+
+    fn get(&self, key: &K, hash: u64, now: Instant) -> Option<&V> {
+        self.record(key, hash)
             .filter(|e| now < e.event.0)
             .map(|e| &e.value)
     }
@@ -167,16 +190,28 @@ impl<K: Eq + Hash, V> Bucket<K, V> {
         &mut self,
         key: K,
         value: V,
+        hash: u64,
         deadline: Instant,
         version: &AtomicU64,
-        usage: Option<(u64, usize)>,
-    ) -> Option<(Arc<K>, Record<V>)> {
-        let entry = self.entries.entry(Arc::new(key));
-        let key = entry.key().clone();
+    ) -> (Event, Option<RetiredRecord<K, V>>) {
+        // Every TTL bucket uses FxBuildHasher. Reuse the route hash even
+        // on insertion and allocate a shared key only for a vacant slot.
+        let hash = table_hash(hash);
+        let entry = self
+            .entries
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(hash, &key);
+        let stored = match &entry {
+            RawEntryMut::Occupied(entry) => {
+                drop(key);
+                entry.key().clone()
+            }
+            RawEntryMut::Vacant(_) => Arc::new(key),
+        };
         let event = (deadline, version.fetch_add(1, Ordering::Relaxed));
         let record = Record { event, value };
         let old = match entry {
-            hashbrown::hash_map::Entry::Occupied(mut entry) => {
+            RawEntryMut::Occupied(mut entry) => {
                 let previous = entry.insert(record);
                 let old_key = self
                     .deadlines
@@ -184,30 +219,19 @@ impl<K: Eq + Hash, V> Bucket<K, V> {
                     .expect("one timer per record");
                 Some((old_key, previous))
             }
-            hashbrown::hash_map::Entry::Vacant(entry) => {
-                entry.insert(record);
+            RawEntryMut::Vacant(entry) => {
+                entry.insert_hashed_nocheck(hash, stored.clone(), record);
                 None
             }
         };
-        if let Some((stamp, weight)) = usage {
-            self.history.get_or_insert_with(Default::default).write(
-                old.as_ref().map(|(_, r)| r.event.1),
-                event.1,
-                stamp,
-                weight,
-            );
-        }
-        self.deadlines.insert(event, key);
-        old
+        self.deadlines.insert(event, stored);
+        (event, old)
     }
 
-    fn detach(&mut self, key: &K) -> Option<(Arc<K>, V)> {
+    fn detach(&mut self, key: &K) -> Option<RetiredRecord<K, V>> {
         let (key, record) = self.entries.remove_entry(key)?;
         self.deadlines.remove(&record.event);
-        if let Some(history) = &mut self.history {
-            history.remove(record.event.1);
-        }
-        Some((key, record.value))
+        Some((key, record))
     }
 }
 
@@ -230,8 +254,8 @@ macro_rules! ttl_configuration {
         }
 
         /// Combine per-entry deadlines with manual capacity options. Set
-        /// background_enabled to false. Global limits require locking all shards in order.
-        /// A per-shard limit alone requires only the target shard.
+        /// background_enabled to false. Global writes lock the target, expired slots
+        /// and potential victim slots in ascending order.
         pub fn try_with_eviction(
             shards: usize,
             options: EvictionOptions<K, V>,
@@ -253,6 +277,15 @@ macro_rules! ttl_configuration {
                 return Err(EvictionError::BackgroundNotAllowed);
             }
             let mut state = State::new(shards, clock);
+            let domains =
+                if options.config().max_entries.is_some() || options.memory_budget().is_some() {
+                    1
+                } else {
+                    state.slots.len()
+                };
+            state.indexes = std::iter::repeat_with(Mutex::default)
+                .take(domains)
+                .collect();
             state.options = Some(options);
             Ok(Self {
                 inner: Arc::new(state),
@@ -278,6 +311,8 @@ macro_rules! ttl_configuration {
     };
 }
 
+pub(crate) type PendingRemovals<'a, K, V> = Removals<'a, K, V, RwLock<Bucket<K, V>>>;
+
 /// Synchronous TTL map. Clones share data, capacity, notifications and cleanup progress.
 #[derive(Clone)]
 pub struct TtlMap<K, V> {
@@ -289,29 +324,117 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlMap<K, V> {
 
     /// Insert with a relative TTL. Overflow leaves the old entry unchanged.
     pub fn insert(&self, key: K, value: V, ttl: Duration) -> Result<Option<V>, DeadlineOverflow> {
-        let mut retired = Removals::new(&self.inner);
-        if !self.inner.global_limits() {
-            let mut shard = std_write_guard(self.inner.shard(&key), "ttl_write");
-            return retired.insert(std::slice::from_mut(&mut shard), key, value, ttl);
+        let hash = FxBuildHasher.hash_one(&key);
+        self.insert_deferred(key, value, hash, ttl, false, &mut self.pending())
+    }
+
+    pub(crate) fn configure_loading(&mut self, idle: Option<Duration>, width: Option<usize>) {
+        let state = Arc::get_mut(&mut self.inner).expect("private new map");
+        state.idle = idle;
+        if let Some(width) = width {
+            let per_domain = width.div_ceil(state.indexes.len());
+            let options = state.options.as_ref().unwrap();
+            let config = options.config();
+            let capacity = config
+                .max_entries
+                .or(config.max_items_per_shard)
+                .unwrap_or(per_domain);
+            for index in &mut state.indexes {
+                index.get_mut().unwrap().admission = Some(Sketch::new(
+                    per_domain,
+                    capacity,
+                    options.memory_budget().is_some(),
+                ));
+            }
         }
-        let mut guards = Vec::with_capacity(self.inner.slots.len());
-        for slot in &self.inner.slots {
-            guards.push(std_write_guard(slot, "ttl_write"));
+    }
+
+    pub(crate) fn remove_deferred(
+        &self,
+        key: &K,
+        retired: &mut PendingRemovals<'_, K, V>,
+    ) -> Option<V> {
+        retired.remove(
+            &mut *std_write_guard(self.inner.shard(key), "ttl_remove"),
+            key,
+        );
+        retired.explicit_value().cloned()
+    }
+
+    pub(crate) fn pending(&self) -> PendingRemovals<'_, K, V> {
+        Removals::new(&self.inner)
+    }
+
+    pub(crate) fn insert_deferred(
+        &self,
+        key: K,
+        value: V,
+        hash: u64,
+        ttl: Duration,
+        admission: bool,
+        retired: &mut PendingRemovals<'_, K, V>,
+    ) -> Result<Option<V>, DeadlineOverflow> {
+        let request = Write::new(&self.inner, key, value, hash, ttl, admission);
+        let slot = request.slot;
+        let mut input = Some(request);
+        let mut required = std::collections::BTreeSet::new();
+        // Avoid heap buffers on an ordinary single-shard commit.
+        {
+            let mut guard = std_write_guard(&self.inner.slots[slot], "ttl_write");
+            let result = retired.attempt(
+                std::slice::from_mut(&mut guard),
+                &[slot],
+                &mut required,
+                &mut input,
+            )?;
+            if input.is_none() {
+                return Ok(result);
+            }
         }
-        retired.insert(&mut guards, key, value, ttl)
+        let mut slots = vec![slot];
+        loop {
+            slots.extend(std::mem::take(&mut required));
+            slots.sort_unstable();
+            let mut guards = Vec::with_capacity(slots.len());
+            for &slot in &slots {
+                guards.push(std_write_guard(&self.inner.slots[slot], "ttl_write"));
+            }
+            let result = retired.attempt(&mut guards, &slots, &mut required, &mut input)?;
+            if input.is_none() {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// Inspect a live value under a shared lock. Does not renew, record
+    /// demand, or physically retire an expired entry.
+    pub fn peek(&self, key: &K) -> Option<V> {
+        let hash = FxBuildHasher.hash_one(key);
+        let slot = (hash % self.inner.slots.len() as u64) as usize;
+        std_read_guard(&self.inner.slots[slot], "ttl_peek")
+            .get(key, hash, (self.inner.clock)())
+            .cloned()
     }
 
     /// Read a live value without changing its deadline.
     pub fn get(&self, key: &K) -> Option<V> {
         if self.inner.options.is_none() {
-            return std_read_guard(self.inner.shard(key), "ttl_read")
-                .get(key, (self.inner.clock)())
-                .cloned();
+            return self.peek(key);
         }
-        let mut retired = Removals::new(&self.inner);
-        let mut bucket = std_write_guard(self.inner.shard(key), "ttl_write");
+        self.get_deferred(key, FxBuildHasher.hash_one(key), false, &mut self.pending())
+    }
+
+    pub(crate) fn get_deferred(
+        &self,
+        key: &K,
+        hash: u64,
+        sample: bool,
+        retired: &mut PendingRemovals<'_, K, V>,
+    ) -> Option<V> {
+        let slot = (hash % self.inner.slots.len() as u64) as usize;
+        let mut bucket = std_write_guard(&self.inner.slots[slot], "ttl_write");
         retired
-            .read(&mut bucket, key, None, true, V::clone)
+            .read(&mut bucket, key, Access::Lookup { hash, sample }, V::clone)
             .expect("no deadline change")
     }
 
@@ -320,7 +443,7 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlMap<K, V> {
         let mut retired = Removals::new(&self.inner);
         let mut bucket = std_write_guard(self.inner.shard(key), "ttl_write");
         Ok(retired
-            .read(&mut bucket, key, Some(ttl), false, |_| ())?
+            .read(&mut bucket, key, Access::Renew { ttl, read: false }, |_| ())?
             .is_some())
     }
 
@@ -328,7 +451,12 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlMap<K, V> {
     pub fn get_and_refresh(&self, key: &K, ttl: Duration) -> Result<Option<V>, DeadlineOverflow> {
         let mut retired = Removals::new(&self.inner);
         let mut bucket = std_write_guard(self.inner.shard(key), "ttl_write");
-        retired.read(&mut bucket, key, Some(ttl), true, V::clone)
+        retired.read(
+            &mut bucket,
+            key,
+            Access::Renew { ttl, read: true },
+            V::clone,
+        )
     }
 
     /// Remove the record, returning its value only if still live.
@@ -358,6 +486,33 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlMap<K, V> {
             }
         }
         retired.len()
+    }
+
+    /// Remove every physical entry and reset admission history. The return
+    /// count includes expired records. Listeners run after unlocking.
+    pub fn clear(&self) -> usize {
+        self.clear_deferred(&mut self.pending())
+    }
+
+    pub(crate) fn clear_deferred(&self, events: &mut PendingRemovals<'_, K, V>) -> usize {
+        let mut slots: Vec<_> = self
+            .inner
+            .slots
+            .iter()
+            .map(|slot| std_write_guard(slot, "ttl_clear"))
+            .collect();
+        events.clear(&mut slots)
+    }
+
+    /// Inspect structural storage under shared bucket locks.
+    pub fn metadata(&self) -> TtlMetadata {
+        let guards: Vec<_> = self
+            .inner
+            .slots
+            .iter()
+            .map(|slot| std_read_guard(slot, "ttl_metadata"))
+            .collect();
+        self.inner.metadata(guards.iter().map(|g| &**g))
     }
 
     /// Capture physical occupancy and counters in shard order.
@@ -398,32 +553,71 @@ impl<K: Eq + Hash + Clone, V: Clone> AsyncTtlMap<K, V> {
         ttl: Duration,
     ) -> Result<Option<V>, DeadlineOverflow> {
         let mut retired = Removals::new(&self.inner);
-        if !self.inner.global_limits() {
-            let mut shard = self.inner.shard(&key).write().await;
-            return retired.insert(std::slice::from_mut(&mut shard), key, value, ttl);
+        let admission = false;
+        let hash = FxBuildHasher.hash_one(&key);
+        let request = Write::new(&self.inner, key, value, hash, ttl, admission);
+        let slot = request.slot;
+        let mut input = Some(request);
+        let mut required = std::collections::BTreeSet::new();
+        // Avoid heap buffers on an ordinary single-shard commit.
+        {
+            let mut guard = self.inner.slots[slot].write().await;
+            let result = retired.attempt(
+                std::slice::from_mut(&mut guard),
+                &[slot],
+                &mut required,
+                &mut input,
+            )?;
+            if input.is_none() {
+                return Ok(result);
+            }
         }
-        let mut guards = Vec::with_capacity(self.inner.slots.len());
-        for slot in &self.inner.slots {
-            guards.push(slot.write().await);
+        let mut slots = vec![slot];
+        loop {
+            slots.extend(std::mem::take(&mut required));
+            slots.sort_unstable();
+            let mut guards = Vec::with_capacity(slots.len());
+            for &slot in &slots {
+                guards.push(self.inner.slots[slot].write().await);
+            }
+            let result = retired.attempt(&mut guards, &slots, &mut required, &mut input)?;
+            if input.is_none() {
+                return Ok(result);
+            }
         }
-        retired.insert(&mut guards, key, value, ttl)
+    }
+
+    /// Inspect a live value under a shared lock without changing
+    /// expiration, recording demand, or retiring a record.
+    pub async fn peek(&self, key: &K) -> Option<V> {
+        let hash = FxBuildHasher.hash_one(key);
+        let slot = (hash % self.inner.slots.len() as u64) as usize;
+        self.inner.slots[slot]
+            .read()
+            .await
+            .get(key, hash, (self.inner.clock)())
+            .cloned()
     }
 
     /// Read a live value without changing its deadline.
     pub async fn get(&self, key: &K) -> Option<V> {
         if self.inner.options.is_none() {
-            return self
-                .inner
-                .shard(key)
-                .read()
-                .await
-                .get(key, (self.inner.clock)())
-                .cloned();
+            return self.peek(key).await;
         }
+        let hash = FxBuildHasher.hash_one(key);
+        let slot = (hash % self.inner.slots.len() as u64) as usize;
         let mut retired = Removals::new(&self.inner);
-        let mut bucket = self.inner.shard(key).write().await;
+        let mut bucket = self.inner.slots[slot].write().await;
         retired
-            .read(&mut bucket, key, None, true, V::clone)
+            .read(
+                &mut bucket,
+                key,
+                Access::Lookup {
+                    hash,
+                    sample: false,
+                },
+                V::clone,
+            )
             .expect("no deadline change")
     }
 
@@ -432,7 +626,7 @@ impl<K: Eq + Hash + Clone, V: Clone> AsyncTtlMap<K, V> {
         let mut retired = Removals::new(&self.inner);
         let mut bucket = self.inner.shard(key).write().await;
         Ok(retired
-            .read(&mut bucket, key, Some(ttl), false, |_| ())?
+            .read(&mut bucket, key, Access::Renew { ttl, read: false }, |_| ())?
             .is_some())
     }
 
@@ -444,7 +638,12 @@ impl<K: Eq + Hash + Clone, V: Clone> AsyncTtlMap<K, V> {
     ) -> Result<Option<V>, DeadlineOverflow> {
         let mut retired = Removals::new(&self.inner);
         let mut bucket = self.inner.shard(key).write().await;
-        retired.read(&mut bucket, key, Some(ttl), true, V::clone)
+        retired.read(
+            &mut bucket,
+            key,
+            Access::Renew { ttl, read: true },
+            V::clone,
+        )
     }
 
     /// Remove the record, returning its value only if still live.
@@ -473,6 +672,26 @@ impl<K: Eq + Hash + Clone, V: Clone> AsyncTtlMap<K, V> {
         retired.len()
     }
 
+    /// Remove every physical entry, including expired records. Cancellation
+    /// while waiting for locks leaves data and policy history intact.
+    pub async fn clear(&self) -> usize {
+        let mut events = Removals::new(&self.inner);
+        let mut guards = Vec::with_capacity(self.inner.slots.len());
+        for slot in &self.inner.slots {
+            guards.push(slot.write().await);
+        }
+        events.clear(&mut guards)
+    }
+
+    /// Inspect structural storage under shared bucket locks.
+    pub async fn metadata(&self) -> TtlMetadata {
+        let mut guards = Vec::with_capacity(self.inner.slots.len());
+        for slot in &self.inner.slots {
+            guards.push(slot.read().await);
+        }
+        self.inner.metadata(guards.iter().map(|g| &**g))
+    }
+
     /// Capture physical occupancy and counters in shard order.
     pub async fn ttl_stats(&self) -> TtlStats {
         let mut guards = Vec::with_capacity(self.inner.slots.len());
@@ -495,6 +714,32 @@ impl<K: Eq + Hash + Clone, V: Clone> AsyncTtlMap<K, V> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn cancelling_bulk_clear_before_last_slot_preserves_all_records() {
+        use std::task::{Context, Waker};
+        let map = AsyncTtlMap::new(4);
+        for key in 0..32 {
+            map.insert(key, key, Duration::from_secs(60)).await.unwrap();
+        }
+        let before = map.snapshot().await.version;
+        {
+            let _held = map.inner.slots[3].write().await;
+            let mut clear = std::pin::pin!(map.clear());
+            assert!(
+                clear
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(map.metadata().await.entries, 32);
+        assert_eq!(map.snapshot().await.version, before);
+        assert_eq!(map.clear().await, 32);
+        assert_eq!(map.snapshot().await.version, before + 32);
+        assert_eq!(map.metadata().await.entries, 0);
+    }
+
     #[test]
     fn refresh_and_replacement_never_accumulate_stale_timers() {
         let now = Instant::now();
@@ -512,6 +757,35 @@ mod tests {
         }
         assert_eq!(map.remove(&"k"), Some(4096));
         assert!(map.inner.slots[0].read().unwrap().deadlines.is_empty());
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn global_insert_needs_only_target_and_actual_victims() {
+        let options = EvictionOptions::new(crate::EvictionConfig {
+            background_enabled: false,
+            max_entries: Some(2),
+            ..Default::default()
+        });
+        let map = AsyncTtlMap::try_with_eviction(4, options).unwrap();
+        let key = |idx| {
+            (0u64..128)
+                .find(|key| std::ptr::eq(map.inner.shard(key), &map.inner.slots[idx]))
+                .unwrap()
+        };
+        let held = map.inner.slots[3].write().await;
+        for i in 0..3 {
+            let mut write = std::pin::pin!(map.insert(key(i), i, Duration::from_secs(60)));
+            assert_eq!(
+                write
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+                std::task::Poll::Ready(Ok(None))
+            );
+        }
+        drop(held);
+        assert_eq!(map.get(&key(0)).await, None);
+        assert_eq!(map.ttl_stats().await.evicted, 1);
     }
 
     #[cfg(feature = "async")]

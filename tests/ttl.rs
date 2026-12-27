@@ -374,3 +374,263 @@ fn ordinary_ttl_reports_superseded_expirations_and_only_live_deletes() {
     use starshard::ttl::RemovalCause::*;
     assert_eq!(*events.lock().unwrap(), [(1, Expired), (3, Explicit)]);
 }
+
+#[test]
+fn concurrent_weighted_inserts_and_refreshes_keep_both_indexes_consistent() {
+    let (now, _) = clock();
+    let options = starshard::EvictionOptions::new(starshard::EvictionConfig {
+        max_items_per_shard: Some(5),
+        background_enabled: false,
+        ..Default::default()
+    })
+    .with_memory_budget(70, |_: &usize, v: &usize| *v);
+    let map = TtlMap::try_with_clock_and_eviction(7, now, options).unwrap();
+    std::thread::scope(|scope| {
+        for lane in 0..6 {
+            let map = &map;
+            scope.spawn(move || {
+                for i in 0..1500 {
+                    let k = (lane * 19 + i * 13) % 80;
+                    map.insert(k, (k + i) % 18, TTL).unwrap();
+                    if i % 3 == 0 {
+                        map.remove(&(k / 2));
+                    }
+                    if i % 4 == 0 {
+                        map.get_and_refresh(&k, TTL).unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let snapshot = map.snapshot();
+    let stats = map.ttl_stats();
+    let mut loads = [0; 7];
+    for (k, _) in &snapshot.entries {
+        use std::hash::BuildHasher;
+        loads[(rustc_hash::FxBuildHasher.hash_one(k) % 7) as usize] += 1;
+    }
+    assert!(loads.into_iter().all(|n| n <= 5));
+    assert!(stats.estimated_weight <= 70);
+    assert_eq!(snapshot.entries.len(), stats.entries);
+    assert_eq!(
+        stats.estimated_weight,
+        snapshot
+            .entries
+            .iter()
+            .map(|(_, v)| *v as u128)
+            .sum::<u128>()
+    );
+}
+
+#[test]
+fn equal_deadlines_preserve_each_maps_version_and_rank_contract() {
+    let (now, _) = clock();
+    let instant = now();
+    let plain = TtlMap::with_clock(1, move || instant);
+    plain.insert(1, 1, TTL).unwrap();
+    assert!(plain.refresh(&1, TTL).unwrap());
+    assert_eq!(plain.snapshot().version, 2);
+    let bounded = TtlMap::try_with_clock_and_eviction(2, now, limits()).unwrap();
+    bounded.insert(1, 1, TTL).unwrap();
+    bounded.insert(2, 2, TTL).unwrap();
+    assert_eq!(bounded.get_and_refresh(&1, TTL), Ok(Some(1)));
+    assert_eq!(bounded.snapshot().version, 2);
+    bounded.insert(3, 3, TTL).unwrap();
+    assert_eq!(bounded.get(&2), None);
+    assert_eq!(bounded.ttl_stats().estimated_weight, 4);
+}
+
+#[test]
+fn ttl_uses_one_route_hash_and_keeps_the_original_key_on_replacement() {
+    use std::hash::{Hash, Hasher};
+    #[derive(Clone)]
+    struct Key(u64, Arc<AtomicU64>);
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+    impl Eq for Key {}
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, h: &mut H) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.hash(h);
+        }
+    }
+    for bounded in [false, true] {
+        let (now, advance) = clock();
+        let map = if bounded {
+            TtlMap::try_with_clock_and_eviction(
+                64,
+                now,
+                starshard::EvictionOptions::new(starshard::EvictionConfig {
+                    max_entries: Some(128),
+                    background_enabled: false,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        } else {
+            TtlMap::with_clock(64, now)
+        };
+        let stored = Key(123, Arc::default());
+        let query = Key(123, Arc::default());
+        assert_eq!(map.insert(stored.clone(), 1, TTL), Ok(None));
+        assert_eq!(stored.1.load(Ordering::Relaxed), 1);
+        advance(1);
+        assert_eq!(map.insert(query.clone(), 2, TTL), Ok(Some(1)));
+        assert_eq!(query.1.swap(0, Ordering::Relaxed), 1);
+        advance(10);
+        assert_eq!(map.get(&query), Some(2));
+        assert_eq!(query.1.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&map.snapshot().entries[0].0.1, &stored.1));
+        advance(11);
+        assert_eq!(map.get(&query), None);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn peek_does_not_promote_a_victim_or_expire_a_physical_record() {
+    use starshard::{EvictionConfig, EvictionOptions, ttl::AsyncTtlMap};
+    let (now, advance) = clock();
+    let map = AsyncTtlMap::try_with_clock_and_eviction(
+        8,
+        now,
+        EvictionOptions::new(EvictionConfig {
+            max_entries: Some(2),
+            background_enabled: false,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    map.insert(1, 1, TTL).await.unwrap();
+    map.insert(2, 2, TTL).await.unwrap();
+    assert_eq!(map.peek(&1).await, Some(1));
+    map.insert(3, 3, TTL).await.unwrap();
+    assert_eq!(map.peek(&1).await, None);
+    advance(10);
+    assert_eq!(map.peek(&3).await, None);
+    assert_eq!(map.ttl_stats().await.expired, 0);
+    assert_eq!(map.get(&3).await, None);
+    assert_eq!(map.ttl_stats().await.expired, 1);
+}
+
+#[test]
+fn repeated_lru_hit_respects_intervening_hits_and_writes_across_buckets() {
+    use starshard::{EvictionConfig, EvictionOptions};
+    let (now, _) = clock();
+    let map = TtlMap::try_with_clock_and_eviction(
+        7,
+        now,
+        EvictionOptions::new(EvictionConfig {
+            max_entries: Some(2),
+            background_enabled: false,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    map.insert(1, 1, TTL).unwrap();
+    map.insert(2, 2, TTL).unwrap();
+    for k in [1, 1, 2, 2, 1, 1] {
+        assert_eq!(map.get(&k), Some(k));
+    }
+    map.insert(3, 3, TTL).unwrap();
+    assert_eq!(map.peek(&2), None);
+    assert_eq!(map.get(&1), Some(1));
+    map.insert(3, 33, TTL).unwrap();
+    assert_eq!(map.get(&1), Some(1));
+    map.insert(4, 4, TTL).unwrap();
+    assert_eq!(map.peek(&3), None);
+    assert_eq!(map.peek(&1), Some(1));
+    assert_eq!(map.ttl_stats().evicted, 2);
+}
+
+#[test]
+fn mixed_weighted_lru_matches_an_ordered_model_across_renewals_and_clears() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use starshard::{EvictionConfig, EvictionOptions};
+    for shards in [1, 7, 64] {
+        let (now, advance) = clock();
+        let map = TtlMap::try_with_clock_and_eviction(
+            shards,
+            now,
+            EvictionOptions::new(EvictionConfig {
+                max_entries: Some(7),
+                background_enabled: false,
+                ..Default::default()
+            })
+            .with_memory_budget(19, |_: &u64, v: &usize| *v),
+        )
+        .unwrap();
+        let mut model: Vec<(u64, usize, u64)> = Vec::new();
+        let mut rng = StdRng::seed_from_u64(748);
+        let mut tick = 0;
+        for step in 0..10000 {
+            if step % 11 == 0 {
+                tick += 1;
+                advance(tick);
+            }
+            model.retain(|&(_, _, deadline)| deadline > tick);
+            let k = rng.random_range(0..13);
+            let ttl = rng.random_range(1..8);
+            let duration = Duration::from_millis(ttl);
+            let pos = model.iter().position(|entry| entry.0 == k);
+            let old = pos.map(|i| model[i].1);
+            match rng.random_range(0..100) {
+                0..=44 => {
+                    let weight = rng.random_range(0..10);
+                    assert_eq!(map.insert(k, weight, duration), Ok(old));
+                    if let Some(i) = pos {
+                        model.remove(i);
+                    }
+                    model.push((k, weight, tick + ttl));
+                    while model.len() > 7 || model.iter().map(|x| x.1).sum::<usize>() > 19 {
+                        model.remove(0);
+                    }
+                }
+                45..=59 => {
+                    assert_eq!(map.get(&k), old);
+                    if let Some(i) = pos {
+                        let entry = model.remove(i);
+                        model.push(entry);
+                    }
+                }
+                60..=69 => {
+                    assert_eq!(map.refresh(&k, duration), Ok(pos.is_some()));
+                    if let Some(i) = pos {
+                        model[i].2 = tick + ttl;
+                    }
+                }
+                70..=79 => {
+                    assert_eq!(map.get_and_refresh(&k, duration), Ok(old));
+                    if let Some(i) = pos {
+                        let mut entry = model.remove(i);
+                        entry.2 = tick + ttl;
+                        model.push(entry);
+                    }
+                }
+                80..=89 => {
+                    assert_eq!(map.remove(&k), old);
+                    if let Some(i) = pos {
+                        model.remove(i);
+                    }
+                }
+                90..=94 => {
+                    map.clean_expired(3);
+                }
+                95 => {
+                    map.clear();
+                    model.clear();
+                }
+                _ => assert_eq!(map.peek(&k), old),
+            }
+            let mut actual = map.snapshot().entries;
+            let mut expected = model.iter().map(|&(k, v, _)| (k, v)).collect::<Vec<_>>();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "shards={shards} step={step}");
+            assert!(map.ttl_stats().estimated_weight <= 19);
+        }
+    }
+}
