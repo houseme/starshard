@@ -232,7 +232,7 @@ where
             );
         }
         dispatch.entries.reserve(plans.len());
-        let mut maps: Vec<&mut HashMap<K, V, S>> =
+        let mut maps: Vec<&mut types::ShardTable<K, V, S>> =
             guards.iter_mut().map(|guard| &mut ***guard).collect();
         for (candidate, position) in &plans {
             if maps[*position].len() <= limit || !self.lifecycle.validate(candidate) {
@@ -414,7 +414,7 @@ where
         // Resolve all Cow copies and reserve callback storage before the first
         // deletion. From here through callback dispatch there is no await.
         dispatch.entries.reserve(plans.len());
-        let mut maps: Vec<&mut HashMap<K, V, S>> =
+        let mut maps: Vec<&mut types::ShardTable<K, V, S>> =
             guards.iter_mut().map(|guard| &mut ***guard).collect();
         for (candidate, location) in &plans {
             if !self.lifecycle.validate(candidate) {

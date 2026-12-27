@@ -11,8 +11,14 @@ pub(super) fn try_tokio_read<T>(
 
 use helpers::try_std_read;
 
+fn try_shard_read<T>(
+    lock: &ShardLock<T>,
+) -> Result<parking_lot::MappedRwLockReadGuard<'_, T>, WouldBlock> {
+    helpers::probe(lock.try_read())
+}
+
 macro_rules! immediate_reads {
-    ($map:ident, $acquire:ident) => {
+    ($map:ident, $acquire:ident, $data:ident) => {
         impl<K, V, S> $map<K, V, S>
         where
             K: Eq + Hash + Clone + Send + Sync,
@@ -66,7 +72,7 @@ macro_rules! immediate_reads {
                 let active;
                 let mut value = None;
                 if let Some(shard) = shard {
-                    active = $acquire(shard)?;
+                    active = $data(shard)?;
                     value = helpers::lookup(&active, key, hash);
                 }
                 let previous;
@@ -76,7 +82,7 @@ macro_rules! immediate_reads {
                     if let Some(slots) = previous.as_ref()
                         && let Some(shard) = &slots[(hash % slots.len() as u64) as usize]
                     {
-                        source = $acquire(shard)?;
+                        source = $data(shard)?;
                         value = helpers::lookup(&source, key, hash);
                     }
                 }
@@ -88,13 +94,64 @@ macro_rules! immediate_reads {
     };
 }
 
-immediate_reads!(ShardedHashMap, try_std_read);
+immediate_reads!(ShardedHashMap, try_std_read, try_shard_read);
 #[cfg(feature = "async")]
-immediate_reads!(AsyncShardedHashMap, try_tokio_read);
+immediate_reads!(AsyncShardedHashMap, try_tokio_read, try_tokio_read);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishing_while_readers_are_active_does_not_retain_retired_shards() {
+        let map = ShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+        map.insert(1, 10);
+        let retained = map.snapshot_view();
+        // A layout can reuse a lock handle, but never the retired table.
+        // Track the Cow storage separately from the actual migration source.
+        let storage = Arc::downgrade(
+            &map.shards.read().unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .snapshot(),
+        );
+        let start = std::sync::Barrier::new(5);
+        let retired = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert_eq!(map.get(&1), Some(10));
+                    start.wait();
+                    for _ in 0..1000 {
+                        assert_eq!(map.get(&1), Some(10));
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..8 {
+                assert_eq!(map.publish_read_directory(), 1);
+                assert!(map.release_read_directory());
+            }
+            map.publish_read_directory();
+            map.start_rebalance_online(7).unwrap();
+            let retired = Arc::downgrade(
+                map.previous_shards.read().unwrap().as_ref().unwrap()[0]
+                    .as_ref()
+                    .unwrap(),
+            );
+            map.advance_rebalance(1);
+            assert!(!map.release_read_directory());
+            retired
+        });
+        assert!(retired.upgrade().is_none());
+        assert_eq!(map.insert(1, 11), Some(10));
+        assert_eq!(retained.get(&1), Some(&10));
+        assert_eq!(map.get(&1), Some(11));
+        assert!(storage.upgrade().is_some());
+        drop(retained);
+        assert!(storage.upgrade().is_none());
+    }
 
     #[test]
     fn published_slots_bypass_directory_only_until_the_generation_changes() {
@@ -163,8 +220,11 @@ mod tests {
         map.start_rebalance_online(7).unwrap();
         let old = map.previous_shards.write().unwrap();
         probe();
+        // Pin the actual source. Its table may have moved out of the
+        // direct handle that was active before start_rebalance_online.
+        let source = old.as_ref().unwrap()[0].clone().unwrap();
         drop(old);
-        let write = shard.write().unwrap();
+        let write = source.write().unwrap();
         probe();
         drop(write);
         assert_eq!(map.try_get("job"), Ok(Some(7)));

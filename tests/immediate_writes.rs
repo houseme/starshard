@@ -97,3 +97,121 @@ async fn tokio_timed_out_writes_leave_the_old_generation_intact() {
     assert_eq!(map.try_remove("k"), Ok(None));
     assert!(map.is_empty().await);
 }
+
+#[test]
+fn entry_decision_is_atomic_and_busy_preserves_the_closure() {
+    use starshard::EntryAction::*;
+    let map = ShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+    assert_eq!(map.try_entry(1, |_| (Keep, 9)).ok(), Some(9));
+    assert_eq!(map.try_entry(1, |_| (Remove, ())).ok(), Some(()));
+    assert_eq!(map.initialized_shards(), 0);
+    map.insert(1, 5);
+    let before = map.snapshot_view();
+    map.start_rebalance_online(7).unwrap();
+    let mut called = 0;
+    let (key, retry) = map
+        .read_with(&1, |_| {
+            map.try_entry(1, |old| {
+                called += 1;
+                (Set(old.unwrap() + 1), old.copied())
+            })
+            .unwrap_err()
+        })
+        .unwrap();
+    assert_eq!(map.try_entry(key, retry).ok(), Some(Some(5)));
+    assert_eq!(called, 1);
+    assert_eq!(before.get(&1), Some(&5));
+    let version = map.snapshot_view().version();
+    assert_eq!(
+        map.try_entry(1, |old| (Keep, old.copied())).ok(),
+        Some(Some(6))
+    );
+    assert_eq!(map.snapshot_view().version(), version);
+    map.advance_rebalance(1);
+    assert_eq!(map.get(&1), Some(6));
+    map.start_rebalance_online(3).unwrap();
+    assert_eq!(
+        map.try_entry(1, |old| (Remove, old.copied())).ok(),
+        Some(Some(6))
+    );
+    assert!(map.is_empty());
+    assert_eq!(map.initialized_shards(), 0);
+    map.advance_rebalance(7);
+    assert!(map.is_empty());
+}
+
+#[test]
+fn contending_entry_decisions_do_not_lose_increments() {
+    use starshard::EntryAction::Set;
+    let map = ShardedHashMap::<usize, usize>::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    while map
+                        .try_entry(0, |old| (Set(old.copied().unwrap_or(0) + 1), ()))
+                        .is_err()
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(map.get(&0), Some(2000));
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = map.try_entry::<(), _>(0, |_| panic!("decision failed"));
+    }));
+    assert!(failure.is_err());
+    assert_eq!(map.try_get(&0), Ok(Some(2000)));
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn tokio_entry_probes_both_generations_without_waiting() {
+    use starshard::EntryAction::*;
+    let map = starshard::AsyncShardedHashMap::new(1);
+    assert!(
+        map.try_entry(1, |old| (Set(42), old.is_none()))
+            .ok()
+            .unwrap()
+    );
+    map.start_rebalance_online(5).await.unwrap();
+    let blocked = map.try_read_with(&1, |_| {
+        map.try_entry::<(), _>(1, |_| panic!("blocked callback"))
+            .is_err()
+    });
+    assert_eq!(blocked, Ok(Some(true)));
+    assert_eq!(
+        map.try_entry(1, |old| (Set(old.unwrap() + 1), ())).ok(),
+        Some(())
+    );
+    assert_eq!(map.get(&1).await, Some(43));
+    assert!(map.try_entry(1, |_| (Remove, ())).is_ok());
+    map.advance_rebalance(1).await;
+    assert!(map.is_empty().await);
+}
+
+#[cfg(feature = "lifecycle")]
+#[test]
+fn entry_decision_publishes_weight_and_removal() {
+    use starshard::{EntryAction::*, EvictionConfig, EvictionOptions};
+    let map = ShardedHashMap::try_with_manual_eviction(
+        1,
+        rustc_hash::FxBuildHasher,
+        SnapshotMode::Cow,
+        EvictionOptions::new(EvictionConfig {
+            background_enabled: false,
+            ..Default::default()
+        })
+        .with_memory_budget(6, |_: &u64, v: &usize| *v),
+    )
+    .unwrap();
+    assert!(map.try_entry(1, |_| (Set(4), ())).is_ok());
+    assert!(map.try_entry(1, |_| (Set(5), ())).is_ok());
+    assert_eq!(map.eviction_runtime_stats().estimated_weight, 5);
+    map.start_rebalance_online(7).unwrap();
+    assert!(map.try_entry(1, |_| (Remove, ())).is_ok());
+    assert_eq!(map.eviction_runtime_stats().estimated_weight, 0);
+    assert_eq!(map.metrics_snapshot().total_removes, 1);
+}

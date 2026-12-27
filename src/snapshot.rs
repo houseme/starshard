@@ -1,5 +1,6 @@
 //! Immutable views of a coherent map version.
 
+use crate::core::types::ShardTable;
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
 use std::borrow::Borrow;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 
 // Only nonempty shards occupy index entries. Previous slots start at the
 // active shard count, so both generations fit in the same sparse directory.
-pub(crate) type ViewShards<K, V, S> = HashMap<usize, Arc<HashMap<K, V, S>>, FxBuildHasher>;
+pub(crate) type ViewShards<K, V, S> = HashMap<usize, Arc<ShardTable<K, V, S>>, FxBuildHasher>;
 
 /// Unique tables retained by a collection of views beyond a reference cut.
 /// Measurements describe physical copies, so the same logical key can occur
@@ -103,6 +104,11 @@ impl<K, V, S> SnapshotView<K, V, S> {
         }))
     }
 
+    #[cfg(feature = "persistence")]
+    pub(crate) fn tables(&self) -> &ViewShards<K, V, S> {
+        &self.0.shards
+    }
+
     /// Borrow all captured keys and values without acquiring map locks.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.0.shards.values().flat_map(|shard| shard.iter())
@@ -180,7 +186,7 @@ impl<K, V, S> SnapshotView<K, V, S> {
     fn unshared_tables<'a>(
         &'a self,
         other: &'a Self,
-    ) -> impl Iterator<Item = &'a HashMap<K, V, S>> {
+    ) -> impl Iterator<Item = &'a ShardTable<K, V, S>> {
         let [active, previous] = other.0.counts;
         self.0.shards.iter().filter_map(move |(&slot, shard)| {
             // Online resize moves the old directory intact. An unchanged

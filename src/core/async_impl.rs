@@ -14,6 +14,18 @@
 use super::types::ShardData;
 use super::*;
 
+// Avoid moving the large routed future through the tracing wrapper when
+// trace spans are off. Enabled spans still enter on every poll.
+macro_rules! trace_point {
+    ($name:literal, $future:expr) => {{
+        if tracing::level_enabled!(tracing::Level::TRACE) {
+            tracing::Instrument::instrument($future, tracing::trace_span!($name)).await
+        } else {
+            $future.await
+        }
+    }};
+}
+
 #[cfg(feature = "advanced")]
 type KeyGuard<'a, K, V, S> =
     crate::profiling::Guard<'a, tokio::sync::RwLockWriteGuard<'a, ShardData<K, V, S>>>;
@@ -51,8 +63,9 @@ macro_rules! async_guard {
         #[cfg(feature = "advanced")]
         {
             let profiler = &$map.profiling;
-            let mut sample = profiler
-                .enabled()
+            let mut sample = $map
+                .rebalance_tracker
+                .profiling()
                 .then(|| profiler.start(&$map.rebalance_tracker, $target, LockAccess::$mode));
             let mut future = std::pin::pin!($future);
             let guard = std::future::poll_fn(|cx| {
@@ -369,6 +382,8 @@ where
         let slots = async_guard!(self, LockTarget::Directory, Read, self.shards.read()).clone();
         let initialized = slots.iter().flatten().count();
         let retired = routing.replace(slots);
+        self.rebalance_tracker
+            .set_flag(RebalanceTracker::PUBLISHED, true);
         drop(routing);
         drop(retired);
         initialized
@@ -376,8 +391,11 @@ where
 
     /// Release the optional read directory, returning whether one was present.
     pub async fn release_read_directory(&self) -> bool {
-        let retired =
-            async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write()).take();
+        let mut routing = async_guard!(self, LockTarget::Routing, Write, self.routing_lock.write());
+        let retired = routing.take();
+        self.rebalance_tracker
+            .set_flag(RebalanceTracker::PUBLISHED, false);
+        drop(routing);
         retired.is_some()
     }
 
@@ -460,7 +478,11 @@ where
             Write,
             routed_write(shard)
         );
-        if let Some((_slot, previous)) = self.previous_shard(hash).await {
+        // Never await a source lock after finding the key in the pinned target.
+        if self.previous_shard_count.load(Ordering::Relaxed) != 0
+            && helpers::lookup(&active, key, hash).is_none()
+            && let Some((_slot, previous)) = self.previous_shard(hash).await
+        {
             let mut previous = async_guard!(
                 self,
                 LockTarget::PreviousShard(_slot),
@@ -475,6 +497,7 @@ where
     /// Read both generations under the active shard lock. An absent active slot
     /// stays protected by its directory read lock until the fallback finishes,
     /// preventing promotion from slipping between the two lookups.
+    #[inline(always)]
     async fn read_key<Q, R>(&self, key: &Q, f: impl FnOnce(Option<&V>) -> R) -> R
     where
         K: std::borrow::Borrow<Q>,
@@ -485,6 +508,46 @@ where
             self.lifecycle.record_read(key, value.is_some());
             f(value)
         };
+        // On a stable plain map the directory itself pins the layout.
+        // Never queue for a shard with this guard held. Contention, promotion
+        // and global policy maintenance use the normal routing protocol.
+        let plain = self.rebalance_tracker.plain();
+        #[cfg(feature = "lifecycle")]
+        let plain = plain && !self.lifecycle.enabled();
+        let mut cached_hash = None;
+        if plain {
+            tokio::task::coop::consume_budget().await;
+            if let Ok(slots) = self.shards.try_read()
+                && self.previous_shard_count.load(Ordering::Relaxed) == 0
+            {
+                let hash = self.hasher.hash_one(key);
+                let Some(shard) = &slots[(hash % slots.len() as u64) as usize] else {
+                    return observe(None);
+                };
+                if let Ok(data) = shard.try_read() {
+                    let value = helpers::lookup(&data, key, hash);
+                    return observe(value);
+                }
+                // Reuse only the hash. The slot and generation can change while queued.
+                cached_hash = Some(hash);
+            }
+        }
+
+        self.read_routed(key, cached_hash, observe).await
+    }
+
+    // Keep profiled guards out of the uncontended lookup's stack frame.
+    #[inline(never)]
+    async fn read_routed<Q, R>(
+        &self,
+        key: &Q,
+        cached_hash: Option<u64>,
+        observe: impl FnOnce(Option<&V>) -> R,
+    ) -> R
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         // Pick the guard representation once per lookup. The common path
         // keeps only native guards live, including across Tokio suspensions.
         macro_rules! native_read {
@@ -495,7 +558,7 @@ where
         macro_rules! lookup {
             ($guard:ident) => {{
                 let _routing = $guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
-                let hash = self.hasher.hash_one(key);
+                let hash = cached_hash.unwrap_or_else(|| self.hasher.hash_one(key));
                 let index = self.shard_index(hash);
                 let slots;
                 let local;
@@ -533,7 +596,7 @@ where
             }};
         }
         #[cfg(feature = "advanced")]
-        if self.profiling.enabled() {
+        if self.rebalance_tracker.profiling() {
             return lookup!(async_guard);
         }
         lookup!(native_read)
@@ -785,8 +848,32 @@ where
     /// # Returns
     /// - `Option<V>`: previous value if the key was already present.
     ///
-    #[tracing::instrument(skip(self, key, value), level = "trace")]
+    #[inline(always)]
     pub async fn insert(&self, key: K, value: V) -> Option<V> {
+        trace_point!("insert", self.insert_key(key, value))
+    }
+
+    #[inline(always)]
+    async fn insert_key(&self, key: K, value: V) -> Option<V> {
+        // The immediate protocol already pins routing and commits the
+        // entire mutation. On contention join the ordinary lock queues.
+        let unprofiled = self.rebalance_tracker.plain();
+        #[cfg(feature = "lifecycle")]
+        let unprofiled = unprofiled && !self.lifecycle.enabled();
+        let (key, value) = if unprofiled {
+            tokio::task::coop::consume_budget().await;
+            match self.try_insert(key, value) {
+                Ok(previous) => return previous,
+                Err(pair) => pair,
+            }
+        } else {
+            (key, value)
+        };
+        self.insert_slow(key, value).await
+    }
+
+    #[inline(never)]
+    async fn insert_slow(&self, key: K, value: V) -> Option<V> {
         #[cfg(feature = "lifecycle")]
         let operation = self.lifecycle.mutation();
         let mut previous = None;
@@ -879,8 +966,8 @@ where
         let ticket = self.lifecycle.mutation();
         #[cfg(feature = "lifecycle")]
         let prepared = self.lifecycle.prepare_insert(&key, &value);
-        *previous =
-            ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch).insert(key, value);
+        *previous = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch)
+            .insert_routed(key, value, hash);
         #[cfg(feature = "lifecycle")]
         {
             self.lifecycle.record_insert(prepared, previous.is_some());
@@ -889,9 +976,9 @@ where
     }
 
     /// Get a cloned value for an owned-key reference.
-    #[tracing::instrument(skip(self, key), level = "trace")]
+    #[inline(always)]
     pub async fn get(&self, key: &K) -> Option<V> {
-        self.get_borrowed(key).await
+        trace_point!("get", self.read_key(key, |value| value.cloned()))
     }
 
     /// Get a cloned value using a borrowed key, without initializing empty shards.
@@ -902,32 +989,32 @@ where
     /// # Returns
     /// - `Option<V>`: cloned value if the key exists.
     ///
-    #[tracing::instrument(skip(self, key), level = "trace")]
+    #[inline]
     pub async fn get_borrowed<Q>(&self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.read_key(key, |value| value.cloned()).await
+        trace_point!("get_borrowed", self.read_key(key, |value| value.cloned()))
     }
 
     /// Project a value under its read lock without cloning the full value.
     ///
     /// The callback must not reenter this map or wait for another operation on
     /// it: the shard and routing locks remain held while the callback runs.
-    #[tracing::instrument(skip(self, key, f), level = "trace")]
+    #[inline]
     pub async fn read_with<Q, R>(&self, key: &Q, f: impl FnOnce(&V) -> R) -> Option<R>
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.read_key(key, |value| value.map(f)).await
+        trace_point!("read_with", self.read_key(key, |value| value.map(f)))
     }
 
     /// Check whether an owned-key reference exists.
-    #[tracing::instrument(skip(self, key), level = "trace")]
+    #[inline]
     pub async fn contains(&self, key: &K) -> bool {
-        self.contains_borrowed(key).await
+        trace_point!("contains", self.read_key(key, |value| value.is_some()))
     }
 
     /// Check whether a borrowed key exists without cloning its value.
@@ -938,13 +1025,16 @@ where
     /// # Returns
     /// - `bool`: true if the key exists in the map, false otherwise.
     ///
-    #[tracing::instrument(skip(self, key), level = "trace")]
+    #[inline]
     pub async fn contains_borrowed<Q>(&self, key: &Q) -> bool
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.read_key(key, |value| value.is_some()).await
+        trace_point!(
+            "contains_borrowed",
+            self.read_key(key, |value| value.is_some())
+        )
     }
 
     /// Remove an entry using an owned-key reference.
@@ -1369,15 +1459,47 @@ where
     ///
     #[tracing::instrument(skip(self, keys), level = "trace")]
     pub async fn batch_get(&self, keys: &[K]) -> Vec<Option<V>> {
+        self.batch_read_with(keys, Clone::clone).await
+    }
+
+    /// Project values by reference, returning one result per input position.
+    /// Stable layouts group by shard. Callbacks must not reenter this map.
+    /// Results preserve duplicates and misses. Use a snapshot for a coherent cut.
+    pub async fn batch_read_with<R>(&self, keys: &[K], read: impl Fn(&V) -> R) -> Vec<Option<R>> {
+        self.batch_read_impl::<K, K, R>(keys, read).await
+    }
+
+    /// Like batch_read_with, accepting borrowed queries such as a slice of
+    /// string slices for a map keyed by String. The callback runs under lock.
+    pub async fn batch_read_borrowed<Q, R>(
+        &self,
+        keys: &[&Q],
+        read: impl Fn(&V) -> R,
+    ) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.batch_read_impl::<&Q, Q, R>(keys, read).await
+    }
+
+    async fn batch_read_impl<T, Q, R>(&self, keys: &[T], read: impl Fn(&V) -> R) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        T: std::borrow::Borrow<Q> + Hash,
+    {
         match keys {
             [] => {
                 tokio::task::coop::consume_budget().await;
                 return Vec::new();
             }
-            [key] => return vec![self.get(key).await],
+            [key] => return vec![self.read_with(key.borrow(), &read).await],
             _ => {}
         }
-        let mut results = vec![None; keys.len()];
+        let mut results = std::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<_>>();
         let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
         if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
             // Pin empty slots as well as initialized shards. Keep the active
@@ -1397,6 +1519,7 @@ where
                     .as_ref()
                     .expect("routing pins the previous directory");
                 for (key, out) in chunk.iter().zip(output) {
+                    let key: &Q = key.borrow();
                     let hash = self.hasher.hash_one(key);
                     let active;
                     if let Some(shard) = &slots[(hash % slots.len() as u64) as usize] {
@@ -1409,7 +1532,7 @@ where
                         if let Some(value) = helpers::lookup(&active, key, hash) {
                             #[cfg(feature = "lifecycle")]
                             self.lifecycle.record_read(key, true);
-                            *out = Some(value.clone());
+                            *out = Some(read(value));
                             continue;
                         }
                     }
@@ -1428,7 +1551,7 @@ where
                         };
                     #[cfg(feature = "lifecycle")]
                     self.lifecycle.record_read(key, value.is_some());
-                    *out = value.cloned();
+                    *out = value.map(&read);
                 }
             }
             return results;
@@ -1444,32 +1567,154 @@ where
                 None => None,
             };
             for (key, out) in keys.iter().zip(&mut results) {
+                let key: &Q = key.borrow();
                 let value = guard.as_ref().and_then(|data| data.get(key));
                 #[cfg(feature = "lifecycle")]
                 self.lifecycle.record_read(key, value.is_some());
-                *out = value.cloned();
+                *out = value.map(&read);
             }
             return results;
         }
-        let mut next = vec![0; keys.len()];
-        for (index, positions) in helpers::read_groups(keys, count, &self.hasher, &mut next) {
-            let shard =
-                async_guard!(self, LockTarget::Directory, Read, self.shards.read())[index].clone();
-            let Some(shard) = shard else {
-                #[cfg(feature = "lifecycle")]
-                for position in positions {
-                    self.lifecycle.record_read(&keys[position], false);
+        for_batch_shards!(
+            self,
+            keys,
+            async_guard!(self, LockTarget::Directory, Read, self.shards.read()),
+            |index, slot, positions| {
+                let Some(shard) = slot else {
+                    #[cfg(feature = "lifecycle")]
+                    for (position, _) in positions {
+                        self.lifecycle.record_read(keys[position].borrow(), false);
+                    }
+                    continue;
+                };
+                let guard = async_guard!(self, LockTarget::Shard(index), Read, shard.read());
+                for (position, hash) in positions {
+                    let key: &Q = keys[position].borrow();
+                    let value = match hash {
+                        Some(h) => helpers::lookup(&guard, key, h),
+                        None => guard.get(key),
+                    };
+                    #[cfg(feature = "lifecycle")]
+                    self.lifecycle.record_read(key, value.is_some());
+                    results[position] = value.map(&read);
                 }
-                continue;
-            };
-            let guard = async_guard!(self, LockTarget::Shard(index), Read, shard.read());
-            for position in positions {
-                let key = &keys[position];
-                let value = guard.get(key);
-                #[cfg(feature = "lifecycle")]
-                self.lifecycle.record_read(key, value.is_some());
-                results[position] = value.cloned();
             }
+        );
+        results
+    }
+
+    /// Update present values under shard write locks without cloning the inputs.
+    /// Duplicate keys run in input order. Different shards can be visited out
+    /// of order. Committed edits survive cancellation or panic. Callbacks must
+    /// not reenter this map. Capacity enforcement runs once after the batch.
+    pub async fn batch_update_with<R>(
+        &self,
+        keys: &[K],
+        update: impl Fn(&mut V) -> R,
+    ) -> Vec<Option<R>> {
+        self.batch_update_impl::<K, K, R>(keys, update).await
+    }
+
+    /// Like batch_update_with, accepting borrowed queries such as a slice of
+    /// string slices for a map keyed by String. The callback runs under lock.
+    pub async fn batch_update_borrowed<Q, R>(
+        &self,
+        keys: &[&Q],
+        update: impl Fn(&mut V) -> R,
+    ) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.batch_update_impl::<&Q, Q, R>(keys, update).await
+    }
+
+    async fn batch_update_impl<T, Q, R>(
+        &self,
+        keys: &[T],
+        update: impl Fn(&mut V) -> R,
+    ) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        T: std::borrow::Borrow<Q> + Hash,
+    {
+        let mut results = std::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return results;
+        }
+        #[cfg(feature = "lifecycle")]
+        let operation = self.lifecycle.mutation();
+        {
+            let _routing = async_guard!(self, LockTarget::Routing, Read, self.routing_lock.read());
+            let mut edit = |mutation: &mut ShardMutation<'_, K, V, S>, hash: u64, i: usize| {
+                let key: &Q = keys[i].borrow();
+                mutation.update(
+                    key,
+                    hash,
+                    &update,
+                    &mut results[i],
+                    #[cfg(feature = "lifecycle")]
+                    &self.lifecycle,
+                );
+            };
+            if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
+                for (i, key) in keys.iter().enumerate() {
+                    self.with_existing_shard(key.borrow(), |data, hash| {
+                        edit(
+                            &mut ShardMutation::new(data, &self.total_len, &self.write_epoch),
+                            hash,
+                            i,
+                        )
+                    })
+                    .await;
+                }
+            } else {
+                for_batch_shards!(
+                    self,
+                    keys,
+                    async_guard!(self, LockTarget::Directory, Read, self.shards.read()),
+                    |index, slot, positions| {
+                        let Some(shard) = slot else {
+                            continue;
+                        };
+                        let mut data =
+                            async_guard!(self, LockTarget::Shard(index), Write, shard.write());
+                        if data.is_retained()
+                            && !positions.clone().any(|(i, hash)| {
+                                let key: &Q = keys[i].borrow();
+                                match hash {
+                                    Some(h) => helpers::lookup(&data, key, h).is_some(),
+                                    None => data.contains_key(key),
+                                }
+                            })
+                        {
+                            continue;
+                        }
+                        let mut mutation =
+                            ShardMutation::new(&mut data, &self.total_len, &self.write_epoch);
+                        for (i, hash) in positions {
+                            edit(
+                                &mut mutation,
+                                hash.unwrap_or_else(|| self.hasher.hash_one(&keys[i])),
+                                i,
+                            );
+                        }
+                    }
+                );
+            }
+        }
+        #[cfg(feature = "lifecycle")]
+        {
+            for (key, result) in keys.iter().zip(&results) {
+                if result.is_none() {
+                    self.lifecycle.record_read(key.borrow(), false);
+                }
+            }
+            self.enforce_eviction_limits().await;
+            operation.finish();
         }
         results
     }
@@ -2125,11 +2370,23 @@ where
             .details(self.rebalance_tracker.generation.load(Ordering::Relaxed))
     }
 
+    /// Aggregate waits and recording costs across shards, with at most
+    /// twenty rows for two generations, five lock classes and two modes.
+    #[cfg(feature = "advanced")]
+    pub async fn lock_wait_breakdown(&self) -> Vec<LockWaitBreakdown> {
+        self.profiling
+            .breakdown(self.rebalance_tracker.generation.load(Ordering::Relaxed))
+    }
+
     /// Start or stop recording every instrumented acquisition across map clones.
     /// Disabling preserves existing samples and lets admitted guards finish.
     #[cfg(feature = "advanced")]
     pub fn enable_profiling(&self, enabled: bool) {
-        self.profiling.enable(enabled);
+        if enabled {
+            self.profiling.prepare();
+        }
+        self.rebalance_tracker
+            .set_flag(RebalanceTracker::PROFILING, enabled);
     }
 
     /// Forget completed samples and ignore in-flight samples admitted before reset.

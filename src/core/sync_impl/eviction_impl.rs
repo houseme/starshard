@@ -255,7 +255,7 @@ where
         let ticket = self.lifecycle.mutation();
         entries.reserve(self.len());
         for shard in self.all_shards() {
-            let guard = std_read_guard(&shard, "eviction_reconcile");
+            let guard = helpers::recover(shard.read(), "eviction_reconcile");
             for (key, value) in guard.iter() {
                 let weight = self.lifecycle.weight(key, value);
                 entries.push((Arc::new(key.clone()), weight));
@@ -307,10 +307,10 @@ where
                 let mut retry_exclusive = false;
                 for shard in &slots {
                     let Some(shard) = shard else { continue };
-                    if std_read_guard(shard, "eviction_limit").len() <= limit {
+                    if helpers::recover(shard.read(), "eviction_limit").len() <= limit {
                         continue;
                     }
-                    let mut guard = std_write_guard(shard, "eviction_shard");
+                    let mut guard = helpers::recover(shard.write(), "eviction_shard");
                     let candidate_start = candidates.len();
                     candidates.extend(self.lifecycle.candidates_for_keys(
                         policy,
@@ -356,7 +356,7 @@ where
         if config.max_items_per_shard.is_some() {
             per_shard.resize(self.shard_count(), 0_usize);
             for shard in self.all_shards() {
-                let guard = std_read_guard(&shard, "eviction_logical_count");
+                let guard = helpers::recover(shard.read(), "eviction_logical_count");
                 for key in guard.keys() {
                     per_shard[self.shard_index(self.hasher.hash_one(key))] += 1;
                 }
@@ -387,7 +387,7 @@ where
             let active = std_read_guard(&self.shards, "eviction_active")[index].clone();
             let previous = self.previous_shard(hash).map(|(_, shard)| shard);
             for shard in active.into_iter().chain(previous) {
-                let mut guard = std_write_guard(&shard, "eviction_remove");
+                let mut guard = helpers::recover(shard.write(), "eviction_remove");
                 if !guard.contains_key(&*candidate.key) {
                     continue;
                 }

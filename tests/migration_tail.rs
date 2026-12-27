@@ -58,6 +58,45 @@ fn timed_preparation_commits_a_window_before_cloning_the_next() {
 }
 
 #[test]
+fn foreground_promotion_does_not_force_repeated_clones_during_shrink() {
+    struct Counted(usize, Arc<AtomicUsize>);
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Self(self.0, self.1.clone())
+        }
+    }
+
+    let copies = Arc::new(AtomicUsize::new(0));
+    let value = |i| Counted(i, copies.clone());
+    let map = ShardedHashMap::new(17);
+    map.batch_insert((0..2048).map(|i| (i, value(i))));
+    map.start_rebalance_online(1).unwrap();
+    assert_eq!(map.initialized_shards(), 0);
+    assert_eq!(map.insert(0, value(2048)).unwrap().0, 0);
+    copies.store(0, Ordering::Relaxed);
+    let options = RebalanceOptions {
+        batch_size: 32,
+        max_pause_ns: 50_000,
+        ..Default::default()
+    };
+    // Each call must move a key or retire at least one source slot.
+    for _ in 0..(2047 + 17) {
+        let batch = map.advance_rebalance_shared(&options);
+        if batch.complete {
+            break;
+        }
+        assert!(batch.moved_entries > 0 || batch.completed_shards > 0);
+    }
+    let progress = map.rebalance_telemetry();
+    assert!(progress.complete);
+    assert_eq!(progress.moved_entries, 2047);
+    assert_eq!(map.len(), 2048);
+    assert_eq!(map.read_with(&0, |v| v.0), Some(2048));
+    assert_eq!(copies.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn budgeted_shrink_preserves_retained_views_and_publishes_exact_totals() {
     let map = ShardedHashMap::with_snapshot_mode(127, SnapshotMode::Cow);
     map.batch_insert((0..1024).map(|i| (i, i)));
@@ -287,4 +326,87 @@ fn prepared_keys_cannot_resurrect_deletes_or_overwrite_newer_foreground_values()
     assert_eq!(map.get(&key(1)), None);
     assert_eq!(map.get(&key(2)), Some(20));
     assert_eq!(map.len(), 1);
+}
+
+#[test]
+fn shared_worker_separates_routing_time_and_resets_on_new_generation() {
+    let map = ShardedHashMap::new(3);
+    map.batch_insert((0..128).map(|i| (i, i)));
+    let before = map.snapshot_view();
+    let worker = map
+        .spawn_rebalance_with_mode(
+            9,
+            RebalanceOptions {
+                batch_size: 11,
+                ..Default::default()
+            },
+            starshard::RebalanceMode::Shared,
+        )
+        .unwrap();
+    assert!(worker.join().unwrap().completed);
+    assert_eq!(map.snapshot_view().diff(&before).count(), 0);
+    let t = map.rebalance_timings();
+    assert!(t.shared_batches >= 12 && t.exclusive_batches > 0);
+    assert_eq!(
+        t.shared_batches + t.exclusive_batches,
+        map.rebalance_telemetry().batches
+    );
+    assert_eq!(t.total_ns, t.wait_ns + t.shared_ns + t.exclusive_ns);
+    assert_eq!(map.rebalance_telemetry().moved_entries, 128);
+    map.start_rebalance_online(1).unwrap();
+    assert_eq!(map.rebalance_timings().total_ns, 0);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_shared_worker_cancels_while_paused_and_resumes() {
+    let map = starshard::AsyncShardedHashMap::new(3);
+    map.batch_insert((0..128).map(|i| (i, i))).await;
+    map.start_rebalance_online(9).await.unwrap();
+    assert!(map.pause_rebalance().await);
+    let spawn =
+        || map.spawn_rebalance_with_mode(9, Default::default(), starshard::RebalanceMode::Shared);
+    let worker = spawn().await.unwrap();
+    worker.cancel();
+    assert!(!worker.join().await.unwrap().completed);
+    assert_eq!(map.rebalance_timings().shared_batches, 0);
+    assert!(map.resume_rebalance().await);
+    assert!(spawn().await.unwrap().join().await.unwrap().completed);
+    assert!(map.rebalance_timings().shared_batches > 0);
+    assert_eq!(map.len().await, 128);
+}
+
+#[test]
+fn shared_migration_hashes_each_route_once_before_locking_targets() {
+    #[derive(Clone)]
+    struct Counted(usize, Arc<AtomicUsize>);
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+    impl Eq for Counted {}
+    impl Hash for Counted {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.hash(state)
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let map = ShardedHashMap::new(1);
+    let key = |n| Counted(n, calls.clone());
+    for i in 0..512 {
+        map.insert(key(i), i);
+    }
+    map.start_rebalance_online(8).unwrap();
+    map.try_reserve(8192).unwrap();
+    calls.store(0, Ordering::Relaxed);
+    let report = map.advance_rebalance_shared(&Default::default());
+    assert_eq!(report.moved_entries, 512);
+    // Reuse the routing hash on the source. The destination hashes once.
+    assert_eq!(calls.load(Ordering::Relaxed), 512 * 2);
+    assert!(map.advance_rebalance_shared(&Default::default()).complete);
+    for i in 0..512 {
+        assert_eq!(map.get(&key(i)), Some(i));
+    }
 }

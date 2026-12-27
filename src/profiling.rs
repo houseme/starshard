@@ -3,7 +3,7 @@
 use crate::{LockProfile, RebalanceTracker, rebalance::elapsed_ns};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -71,6 +71,51 @@ pub struct LockProfileDetail {
     pub max_hold_ns: u64,
 }
 
+/// Bounded grouping for exporting wait times without per-slot labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
+pub enum LockClass {
+    /// Layout gate.
+    Routing,
+    /// Active directory.
+    Directory,
+    /// Previous directory.
+    PreviousDirectory,
+    /// All active shards.
+    Shard,
+    /// All migration sources.
+    PreviousShard,
+}
+
+/// Cumulative acquisition time grouped by observed cause. A successful
+/// acquisition contributes to exactly one wait bucket. These times include
+/// scheduling delays. The collector runs after release, outside those buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
+pub struct LockWaitBreakdown {
+    /// Generation of the acquired lock, or the initial generation on cancellation.
+    pub generation: u64,
+    /// Physical lock group, independent of the number of shards.
+    pub class: LockClass,
+    /// Read or write.
+    pub access: LockAccess,
+    /// Completed acquisitions.
+    pub acquisitions: u64,
+    /// Wait without observed blocking or cooperative yield.
+    pub immediate_ns: u64,
+    /// Wait with observed contention, even if the task also yielded.
+    pub contended_ns: u64,
+    /// Wait with only exhausted-budget Pending observations.
+    pub budget_ns: u64,
+    /// Abandoned attempts, excluded from acquisitions.
+    pub cancelled: u64,
+    /// Time before cancellation, excluded from successful waits.
+    pub cancelled_ns: u64,
+    /// Time spent selecting and updating the collector stripe, including
+    /// its mutex wait. Excludes start/end clock calls and nested samples.
+    pub recording_ns: u64,
+}
+
 type Key = (u64, LockTarget, LockAccess);
 
 #[derive(Default)]
@@ -81,6 +126,10 @@ struct Counts {
     cancelled: u64,
     recovered: u64,
     wait: u64,
+    contended_ns: u64,
+    budget_ns: u64,
+    cancelled_ns: u64,
+    recording_ns: u64,
     max_wait: u64,
     hold: u64,
     max_hold: u64,
@@ -105,23 +154,14 @@ thread_local! {
 
 #[derive(Default)]
 pub(crate) struct Profiler {
-    enabled: AtomicBool,
     epoch: AtomicU64,
     stripes: OnceLock<Vec<Mutex<Stripe>>>,
 }
 
 impl Profiler {
-    pub(crate) fn enable(&self, enabled: bool) {
-        if enabled {
-            self.stripes
-                .get_or_init(|| (0..STRIPES).map(|_| Mutex::default()).collect());
-        }
-        self.enabled.store(enabled, Ordering::Release);
-    }
-
-    #[inline]
-    pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+    pub(crate) fn prepare(&self) {
+        self.stripes
+            .get_or_init(|| (0..STRIPES).map(|_| Mutex::default()).collect());
     }
 
     pub(crate) fn reset(&self) {
@@ -204,6 +244,46 @@ impl Profiler {
         results.into_values().collect()
     }
 
+    pub(crate) fn breakdown(&self, generation: u64) -> Vec<LockWaitBreakdown> {
+        let mut rows = BTreeMap::new();
+        self.visit(generation, |(generation, target, access), counts| {
+            let class = match target {
+                LockTarget::Routing => LockClass::Routing,
+                LockTarget::Directory => LockClass::Directory,
+                LockTarget::PreviousDirectory => LockClass::PreviousDirectory,
+                LockTarget::Shard(_) => LockClass::Shard,
+                LockTarget::PreviousShard(_) => LockClass::PreviousShard,
+            };
+            let row = rows
+                .entry((generation, class, access))
+                .or_insert(LockWaitBreakdown {
+                    generation,
+                    class,
+                    access,
+                    acquisitions: 0,
+                    immediate_ns: 0,
+                    contended_ns: 0,
+                    budget_ns: 0,
+                    cancelled: 0,
+                    cancelled_ns: 0,
+                    recording_ns: 0,
+                });
+            row.acquisitions = row.acquisitions.saturating_add(counts.acquired);
+            row.immediate_ns = row.immediate_ns.saturating_add(
+                counts
+                    .wait
+                    .saturating_sub(counts.contended_ns)
+                    .saturating_sub(counts.budget_ns),
+            );
+            row.contended_ns = row.contended_ns.saturating_add(counts.contended_ns);
+            row.budget_ns = row.budget_ns.saturating_add(counts.budget_ns);
+            row.cancelled = row.cancelled.saturating_add(counts.cancelled);
+            row.cancelled_ns = row.cancelled_ns.saturating_add(counts.cancelled_ns);
+            row.recording_ns = row.recording_ns.saturating_add(counts.recording_ns);
+        });
+        rows.into_values().collect()
+    }
+
     pub(crate) fn summary(&self, generation: u64) -> Vec<LockProfile> {
         let mut rows = BTreeMap::new();
         self.visit(generation, |(layout, target, access), counts| {
@@ -251,7 +331,11 @@ pub(crate) struct Sample<'a> {
 
 impl Drop for Sample<'_> {
     fn drop(&mut self) {
-        let hold = self.wait.map_or(0, |_| elapsed_ns(self.start));
+        let recording = Instant::now();
+        let elapsed = recording
+            .duration_since(self.start)
+            .as_nanos()
+            .min(u64::MAX.into()) as u64;
         let stripe = match self.key.1 {
             LockTarget::Shard(index) | LockTarget::PreviousShard(index) => index % STRIPES,
             _ => WORKER.with(|i| *i),
@@ -276,6 +360,8 @@ impl Drop for Sample<'_> {
         let row = data.rows.entry(self.key).or_default();
         let Some(wait) = self.wait else {
             row.cancelled = row.cancelled.saturating_add(1);
+            row.cancelled_ns = row.cancelled_ns.saturating_add(elapsed);
+            row.recording_ns = row.recording_ns.saturating_add(elapsed_ns(recording));
             return;
         };
         row.acquired = row.acquired.saturating_add(1);
@@ -286,8 +372,14 @@ impl Drop for Sample<'_> {
         row.recovered = row.recovered.saturating_add(u64::from(self.recovered));
         row.wait = row.wait.saturating_add(wait);
         row.max_wait = row.max_wait.max(wait);
-        row.hold = row.hold.saturating_add(hold);
-        row.max_hold = row.max_hold.max(hold);
+        if self.contended {
+            row.contended_ns = row.contended_ns.saturating_add(wait);
+        } else if self.budget_exhausted {
+            row.budget_ns = row.budget_ns.saturating_add(wait);
+        }
+        row.hold = row.hold.saturating_add(elapsed);
+        row.max_hold = row.max_hold.max(elapsed);
+        row.recording_ns = row.recording_ns.saturating_add(elapsed_ns(recording));
     }
 }
 

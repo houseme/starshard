@@ -100,6 +100,33 @@ fn snapshots_and_migration_report_real_slots_and_keep_the_last_two_layouts() {
 }
 
 #[test]
+fn shared_migration_releases_both_guards_between_runs() {
+    for (max_pause_ns, run_limit) in [(0, 4), (u64::MAX, 16)] {
+        let map = ShardedHashMap::new(2);
+        map.batch_insert((0..256usize).map(|key| (key, key)));
+        map.start_rebalance_online(1).unwrap();
+        map.enable_profiling(true);
+        let batch = map.advance_rebalance_shared(&starshard::RebalanceOptions {
+            batch_size: 33,
+            max_pause_ns,
+            ..Default::default()
+        });
+        assert_eq!(batch.moved_entries, 33);
+        let details = map.lock_profile_details();
+        for target in [LockTarget::Shard(0), LockTarget::PreviousShard(0)] {
+            let writes = details
+                .iter()
+                .find(|p| p.target == target && p.access == LockAccess::Write)
+                .unwrap();
+            assert_eq!(
+                writes.acquisitions,
+                batch.moved_entries.div_ceil(run_limit) as u64
+            );
+        }
+    }
+}
+
+#[test]
 fn concurrent_readers_contribute_exact_published_counts() {
     let map = ShardedHashMap::new(1);
     map.insert(0, 7);
@@ -181,6 +208,15 @@ async fn check_cancellation() {
         (read.acquisitions, read.cancelled, read.contention_count),
         (1, 1, 1)
     );
+    let waits = map.lock_wait_breakdown().await;
+    let shard = waits
+        .iter()
+        .find(|w| w.class == starshard::LockClass::Shard && w.access == LockAccess::Read)
+        .unwrap();
+    assert_eq!(shard.acquisitions, 1);
+    assert_eq!(shard.cancelled, 1);
+    assert_eq!(shard.contended_ns, read.total_wait_ns);
+    assert_eq!(shard.budget_ns + shard.immediate_ns, 0);
     assert!(read.total_wait_ns > 0);
     assert_eq!(read.budget_exhausted, 0);
     let write = details
@@ -228,4 +264,167 @@ async fn cooperative_yields_on_an_idle_map_are_not_lock_contention() {
         assert_eq!(row.contention_count, 0, "{row:?}");
     }
     assert_eq!(map.lock_profiles().await[0].contention_count, 0);
+}
+
+#[test]
+fn dense_batches_acquire_one_directory_guard_per_call() {
+    let map = ShardedHashMap::new(8);
+    let keys: Vec<_> = (0..256u64).collect();
+    map.batch_insert(keys.iter().map(|k| (*k, *k)));
+    assert_eq!(map.initialized_shards(), 8);
+    map.enable_profiling(true);
+    assert!(
+        map.batch_get(&keys)
+            .into_iter()
+            .eq(keys.iter().copied().map(Some))
+    );
+    assert!(
+        map.batch_update_with(&keys, |v| {
+            *v += 1;
+            *v
+        })
+        .into_iter()
+        .eq(keys.iter().map(|k| Some(k + 1)))
+    );
+    let rows = map.lock_profile_details();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.target == LockTarget::Directory)
+            .unwrap()
+            .acquisitions,
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| matches!(row.target, LockTarget::Shard(_)))
+            .map(|row| row.acquisitions)
+            .sum::<u64>(),
+        16
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_dense_batches_acquire_one_directory_guard_per_call() {
+    let map = starshard::AsyncShardedHashMap::new(8);
+    let keys: Vec<_> = (0..256u64).collect();
+    map.batch_insert(keys.iter().map(|k| (*k, *k))).await;
+    assert_eq!(map.initialized_shards().await, 8);
+    map.enable_profiling(true);
+    assert!(
+        map.batch_get(&keys)
+            .await
+            .into_iter()
+            .eq(keys.iter().copied().map(Some))
+    );
+    assert!(
+        map.batch_update_with(&keys, |v| {
+            *v += 1;
+            *v
+        })
+        .await
+        .into_iter()
+        .eq(keys.iter().map(|k| Some(k + 1)))
+    );
+    let rows = map.lock_profile_details().await;
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.target == LockTarget::Directory)
+            .unwrap()
+            .acquisitions,
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| matches!(row.target, LockTarget::Shard(_)))
+            .map(|row| row.acquisitions)
+            .sum::<u64>(),
+        16
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn tokio_publication_and_profiling_can_be_toggled_independently() {
+    let map = starshard::AsyncShardedHashMap::new(1);
+    map.insert(1, 1).await;
+    let other = map.clone();
+    for _ in 0..3 {
+        map.enable_profiling(true);
+        assert_eq!(other.publish_read_directory().await, 1);
+        other.enable_profiling(false);
+        map.reset_lock_profiles();
+        assert_eq!(map.insert(1, 2).await, Some(1));
+        assert_eq!(other.get(&1).await, Some(2));
+        assert!(map.lock_profile_details().await.is_empty());
+        other.enable_profiling(true);
+        assert!(map.release_read_directory().await);
+        map.reset_lock_profiles();
+        assert_eq!(other.insert(1, 1).await, Some(2));
+        assert_eq!(map.get_borrowed(&1).await, Some(1));
+        let rows = map.lock_profile_details().await;
+        for target in [
+            LockTarget::Routing,
+            LockTarget::Directory,
+            LockTarget::Shard(0),
+        ] {
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.target == target)
+                    .map(|row| row.acquisitions)
+                    .sum::<u64>(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_waits_account_for_each_sample_once_and_reset() {
+    let map = ShardedHashMap::new(64);
+    map.enable_profiling(true);
+    for k in 0..1024 {
+        map.insert(k, k);
+        map.get(&k);
+    }
+    map.start_rebalance_online(32).unwrap();
+    map.advance_rebalance(64);
+    map.enable_profiling(false);
+    let rows = map.lock_wait_breakdown();
+    let details = map.lock_profile_details();
+    assert!(rows.len() <= 20 && rows.len() < details.len());
+    assert_eq!(
+        rows.iter().map(|r| r.acquisitions).sum::<u64>(),
+        details.iter().map(|d| d.acquisitions).sum::<u64>()
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.immediate_ns + r.budget_ns + r.contended_ns)
+            .sum::<u64>(),
+        details.iter().map(|d| d.total_wait_ns).sum::<u64>()
+    );
+    map.reset_lock_profiles();
+    assert!(map.lock_wait_breakdown().is_empty());
+}
+
+#[test]
+fn repeated_active_overwrites_do_not_acquire_old_locks() {
+    let map = ShardedHashMap::new(1);
+    map.batch_insert([(0, 0), (1, 10)]);
+    map.start_rebalance_online(8).unwrap();
+    map.enable_profiling(true);
+    for i in 1..=128 {
+        assert_eq!(map.insert(0, i), Some(i - 1));
+    }
+    let rows = map.lock_profile_details();
+    for target in [LockTarget::PreviousDirectory, LockTarget::PreviousShard(0)] {
+        let n = rows
+            .iter()
+            .filter(|r| r.target == target)
+            .map(|r| r.acquisitions)
+            .sum::<u64>();
+        assert_eq!(n, 1, "{target:?}");
+    }
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get(&1), Some(10));
 }

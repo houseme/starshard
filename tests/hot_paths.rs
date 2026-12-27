@@ -115,6 +115,53 @@ impl PartialEq for Key {
 impl Eq for Key {}
 
 #[test]
+fn migrating_overwrite_moves_the_stored_key_without_cloning_it() {
+    let stored = Arc::new(AtomicUsize::new(0));
+    let query = |i| Key(i, Arc::default());
+    let map = ShardedHashMap::new(7);
+    map.insert(Key(1, stored.clone()), 10);
+    map.start_rebalance_online(1).unwrap();
+    map.try_reserve(32).unwrap();
+    let version = map.snapshot_view().version();
+    stored.store(0, Ordering::Relaxed);
+    assert_eq!(map.insert(query(1), 11), Some(10));
+    assert_eq!(map.insert(query(1), 12), Some(11));
+    assert_eq!(map.insert(query(2), 20), None);
+    assert_eq!(stored.load(Ordering::Relaxed), 0);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.snapshot_view().version(), version + 3);
+    map.advance_rebalance(7);
+    assert_eq!(map.rebalance_telemetry().moved_entries, 0);
+    let (key, value) = map.remove_if(&query(1), |_, _| true).unwrap();
+    assert!(Arc::ptr_eq(&stored, &key.1));
+    assert_eq!(value, 12);
+    assert_eq!(map.get(&query(2)), Some(20));
+}
+
+#[test]
+fn migrating_batch_preserves_cow_views_and_counts_only_new_keys() {
+    let map = ShardedHashMap::with_snapshot_mode(2, SnapshotMode::Cow);
+    map.batch_insert([(1, 10), (2, 20), (3, 30)]);
+    let old = map.snapshot_view();
+    map.start_rebalance_online(1).unwrap();
+    map.try_reserve(32).unwrap();
+    assert_eq!(map.batch_insert([(1, 11), (1, 12), (4, 40)]), 1);
+    let mid = map.snapshot_view();
+    assert_eq!(map.batch_insert([(2, 22), (3, 33), (5, 50)]), 1);
+    map.advance_rebalance(2);
+    let current = map.snapshot_view();
+    assert_eq!(old.get(&1), Some(&10));
+    assert_eq!(mid.get(&1), Some(&12));
+    assert_eq!(mid.get(&2), Some(&20));
+    assert_eq!(mid.get(&5), None);
+    assert_eq!(current.len(), 5);
+    assert_eq!(current.version(), old.version() + 6);
+    for (key, value) in [(1, 12), (2, 22), (3, 33), (4, 40), (5, 50)] {
+        assert_eq!(current.get(&key), Some(&value));
+    }
+}
+
+#[test]
 fn migration_reuses_each_prepared_key_once() {
     let clones = Arc::new(AtomicUsize::new(0));
     let map = ShardedHashMap::new(1);
@@ -505,6 +552,11 @@ fn read_hits_reuse_routing_hash_and_custom_builders_can_use_another_seed() {
         assert_eq!(map.try_get(&key), Ok(Some(17)));
         assert_eq!(view.get(&key), Some(&17));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+        if !migrating {
+            calls.store(0, Ordering::Relaxed);
+            assert_eq!(map.insert(key.clone(), 17), Some(17));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
     }
 
     drop(map);
@@ -548,11 +600,258 @@ fn read_hits_reuse_routing_hash_and_custom_builders_can_use_another_seed() {
         }
     }
     let custom = ShardedHashMap::with_shards_and_hasher(5, Seed(19));
-    custom.insert("cargo".to_owned(), 4);
+    custom.insert("cargo".to_owned(), 3);
+    assert_eq!(custom.insert("cargo".to_owned(), 4), Some(3));
+    assert_eq!(custom.len(), 1);
     assert_eq!(custom.get_borrowed("cargo"), Some(4));
     assert_eq!(custom.try_get("cargo"), Ok(Some(4)));
     assert_eq!(custom.try_get("absent"), Ok(None));
     assert_eq!(custom.update_with("cargo", |n| *n += 1), Some(()));
     assert_eq!(custom.get_borrowed("cargo"), Some(5));
-    assert_eq!(custom.try_remove("cargo"), Ok(Some(5)));
+    let keys = ["cargo", "missing", "cargo"];
+    assert_eq!(
+        custom.batch_read_borrowed(&keys, |n| *n),
+        [Some(5), None, Some(5)]
+    );
+    assert_eq!(
+        custom.batch_update_borrowed(&keys, |n| {
+            *n += 1;
+            *n
+        }),
+        [Some(6), None, Some(7)]
+    );
+    custom.start_rebalance_online(9).unwrap();
+    while !custom
+        .advance_rebalance_shared(&Default::default())
+        .complete
+    {}
+    assert_eq!(custom.get_borrowed("cargo"), Some(7));
+    custom.start_rebalance_online(2).unwrap();
+    custom.advance_rebalance(9);
+    custom.start_rebalance_online(1).unwrap();
+    custom.try_reserve(16).unwrap();
+    assert_eq!(custom.insert("cargo".to_owned(), 8), Some(7));
+    assert_eq!(custom.insert("cargo".to_owned(), 9), Some(8));
+    assert_eq!(custom.len(), 1);
+    custom.advance_rebalance(2);
+    assert_eq!(custom.try_remove("cargo"), Ok(Some(9)));
+}
+
+#[derive(Clone)]
+struct WideKey(String, Arc<AtomicUsize>);
+impl PartialEq for WideKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for WideKey {}
+impl Hash for WideKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.hash(state);
+    }
+}
+
+#[test]
+fn wide_overwrites_reuse_the_hash_and_preserve_the_stored_key() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let key = WideKey("wide".repeat(64), calls.clone());
+    let map = ShardedHashMap::new(4);
+    map.insert(key.clone(), 1);
+    calls.store(0, Ordering::Relaxed);
+    assert_eq!(map.insert(key.clone(), 2), Some(1));
+    assert_eq!(map.try_insert(key.clone(), 3).ok(), Some(Some(2)));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let other = WideKey(key.0.clone(), Arc::default());
+    assert_eq!(map.insert(other, 3), Some(3));
+    let (stored, v) = map.remove_if(&key, |_, _| true).unwrap();
+    assert!(Arc::ptr_eq(&stored.1, &calls));
+    assert_eq!(v, 3);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_wide_overwrites_reuse_the_hash() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let key = WideKey("wide".repeat(64), calls.clone());
+    let map = starshard::AsyncShardedHashMap::new(4);
+    map.insert(key.clone(), 1).await;
+    calls.store(0, Ordering::Relaxed);
+    assert_eq!(map.insert(key.clone(), 2).await, Some(1));
+    assert_eq!(
+        map.insert_timeout(key.clone(), 3, std::time::Duration::from_secs(1))
+            .await
+            .ok(),
+        Some(Some(2))
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(map.len().await, 1);
+}
+
+#[test]
+fn hot_readers_observe_ordered_writes_across_shared_batches() {
+    let map = ShardedHashMap::with_snapshot_mode(17, SnapshotMode::Cow);
+    map.batch_insert((0..1024usize).map(|key| (key, 0usize)));
+    let old = map.snapshot_view();
+    let gate = std::sync::Barrier::new(9);
+    std::thread::scope(|scope| {
+        for _ in 0..7 {
+            scope.spawn(|| {
+                assert_eq!(map.get(&0), Some(0));
+                gate.wait();
+                let mut seen = 0;
+                for _ in 0..4096 {
+                    let value = map.read_with(&0, |v| *v).unwrap();
+                    assert!((seen..=4096).contains(&value));
+                    seen = value;
+                }
+            });
+        }
+        scope.spawn(|| {
+            gate.wait();
+            for i in 1..=4096 {
+                assert_eq!(map.insert(0, i), Some(i - 1));
+            }
+        });
+        gate.wait();
+        for count in [64, 3, 17] {
+            map.rebalance_to_with_mode(
+                count,
+                starshard::RebalanceOptions {
+                    batch_size: 16,
+                    max_pause_ns: 50_000,
+                    ..Default::default()
+                },
+                starshard::RebalanceMode::Shared,
+            )
+            .unwrap();
+        }
+    });
+    let current = map.snapshot_view();
+    assert_eq!(old.get(&0), Some(&0));
+    assert_eq!(current.get(&0), Some(&4096));
+    assert_eq!(current.len(), old.len());
+    assert_eq!(current.version(), old.version() + 4096);
+}
+
+#[test]
+fn point_writers_survive_repeated_layout_changes_and_drain() {
+    let map = ShardedHashMap::with_snapshot_mode(3, SnapshotMode::Cow);
+    map.batch_insert((0..8).map(|key| (key, 0)));
+    let old = map.snapshot_view();
+    let start = std::sync::Barrier::new(9);
+    std::thread::scope(|scope| {
+        for key in 0..8 {
+            let worker = map.clone();
+            let start = &start;
+            scope.spawn(move || {
+                assert_eq!(worker.get(&key), Some(0));
+                start.wait();
+                for i in 1..=2000 {
+                    assert_eq!(worker.insert(key, i), Some(i - 1));
+                    assert_eq!(worker.read_with(&key, |v| *v), Some(i));
+                }
+            });
+        }
+        start.wait();
+        for count in [127, 1, 3, 67, 2, 3] {
+            map.rebalance_to(count, Default::default()).unwrap();
+            map.start_rebalance_online(count + 1).unwrap();
+            map.advance_rebalance(count);
+            assert_eq!(map.snapshot_view().len(), 8);
+        }
+    });
+    for key in 0..8 {
+        assert_eq!(old.get(&key), Some(&0));
+        assert_eq!(map.get(&key), Some(2000));
+    }
+    map.retain(|k, _| k % 2 == 0);
+    assert_eq!(map.len(), 4);
+    #[cfg(feature = "lifecycle")]
+    assert_eq!(map.drain().count(), 4);
+    #[cfg(not(feature = "lifecycle"))]
+    map.clear();
+    assert!(map.is_empty());
+    for key in 0..8 {
+        assert_eq!(map.get(&key), None);
+        assert_eq!(map.insert(key, 1), None);
+    }
+    assert_eq!(map.len(), 8);
+}
+
+#[test]
+fn point_epochs_match_captured_contents_across_workers_and_layouts() {
+    // More writers than point stripes exercise sharing and lane reuse.
+    let map = ShardedHashMap::new(7);
+    map.batch_insert((0..24usize).map(|i| (i, 0u64)));
+    let initial = map.snapshot_view();
+    let check = || {
+        let view = map.snapshot_view();
+        assert_eq!(view.len(), 24);
+        let increments = view.iter().map(|(_, v)| *v).sum::<u64>();
+        assert_eq!(view.version(), initial.version() + increments);
+    };
+    let gate = std::sync::Barrier::new(25);
+    std::thread::scope(|scope| {
+        for i in 0..24 {
+            let worker = map.clone();
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                for value in 1..=512 {
+                    assert_eq!(worker.insert(i, value), Some(value - 1));
+                }
+            });
+        }
+        gate.wait();
+        for n in [13, 1, 37, 7] {
+            check();
+            map.start_rebalance_online(n).unwrap();
+            check();
+            while !map.advance_rebalance_shared(&Default::default()).complete {
+                check();
+            }
+            check();
+        }
+    });
+    check();
+    let expected = initial.version() + 24 * 512;
+    assert_eq!(map.snapshot_view().version(), expected);
+    assert_eq!(initial.get(&0), Some(&0));
+    #[cfg(feature = "advanced")]
+    {
+        assert!(map.snapshot_at_version(initial.version()).is_none());
+        assert!(map.snapshot_at_version(expected).is_some());
+    }
+    map.clear();
+    assert_eq!(map.snapshot_view().version(), expected + 1);
+    assert_eq!(map.insert(0, 7), None);
+    assert_eq!(map.insert(0, 8), Some(7));
+    assert_eq!(map.snapshot_view().version(), expected + 3);
+}
+
+#[test]
+fn warm_reads_survive_writer_panics_and_non_power_of_two_resizes() {
+    let map = ShardedHashMap::new(64);
+    map.batch_insert((0..257usize).map(|i| (i, i)));
+    for count in [3, 128, 17, 1, 64] {
+        let failed = std::panic::catch_unwind(|| {
+            map.update_with(&0, |v| {
+                *v += 1;
+                panic!("exercise recovery")
+            });
+        });
+        assert!(failed.is_err());
+        let current = map.get(&0).unwrap();
+        assert_eq!(map.read_with(&0, |v| *v), Some(current));
+        let before = map.snapshot_view();
+        map.rebalance_to_with_mode(count, Default::default(), starshard::RebalanceMode::Shared)
+            .unwrap();
+        assert_eq!(map.snapshot_view().diff(&before).count(), 0);
+        for k in 1..257 {
+            assert_eq!(map.get(&k), Some(k));
+            assert_eq!(map.read_with(&k, |v| *v), Some(k));
+        }
+    }
+    assert_eq!(map.get(&0), Some(5));
 }

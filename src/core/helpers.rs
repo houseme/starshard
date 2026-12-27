@@ -2,11 +2,22 @@
 
 use super::*;
 
+/// Power-of-two layouts need only the low bits. Other layouts keep the
+/// full 64-bit remainder, including on targets with 32-bit pointers.
+#[inline]
+pub(super) fn slot(hash: u64, count: usize) -> usize {
+    if count.is_power_of_two() {
+        hash as usize & (count - 1)
+    } else {
+        (hash % count as u64) as usize
+    }
+}
+
 /// Reuse the routing hash on hits. A custom builder cloned for a shard may
 /// have a different seed, so a failed probe is only definitive if hashes agree.
 #[inline]
 pub(crate) fn lookup<'a, K, V, S: BuildHasher, Q: Hash + Eq + ?Sized>(
-    map: &'a HashMap<K, V, S>,
+    map: &'a types::ShardTable<K, V, S>,
     key: &Q,
     hash: u64,
 ) -> Option<&'a V>
@@ -18,27 +29,39 @@ where
             .from_key_hashed_nocheck(h, key)
             .map(|(_, value)| value)
     };
+    let hash = types::table_hash(hash);
     probe(hash).or_else(|| {
         let local = map.hasher().hash_one(key);
         if local == hash { None } else { probe(local) }
     })
 }
 
-/// Match the ordinary reader's poison recovery without queueing for a lock.
-pub(crate) fn try_std_read<T>(lock: &StdRwLock<T>) -> Result<StdReadGuard<'_, T>, WouldBlock> {
-    match lock.try_read() {
+#[inline]
+pub(super) fn recover<T>(result: std::sync::LockResult<T>, context: &'static str) -> T {
+    #[cold]
+    fn poisoned<T>(error: std::sync::PoisonError<T>, context: &'static str) -> T {
+        tracing::error!(context, "rwlock poisoned");
+        error.into_inner()
+    }
+    result.unwrap_or_else(|error| poisoned(error, context))
+}
+
+#[inline]
+pub(super) fn probe<T>(result: std::sync::TryLockResult<T>) -> Result<T, WouldBlock> {
+    match result {
         Ok(guard) => Ok(guard),
         Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => Err(WouldBlock),
     }
 }
 
+/// Match the ordinary reader's poison recovery without queueing for a lock.
+pub(crate) fn try_std_read<T>(lock: &StdRwLock<T>) -> Result<StdReadGuard<'_, T>, WouldBlock> {
+    probe(lock.try_read())
+}
+
 pub(crate) fn try_std_write<T>(lock: &StdRwLock<T>) -> Result<StdWriteGuard<'_, T>, WouldBlock> {
-    match lock.try_write() {
-        Ok(guard) => Ok(guard),
-        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => Err(WouldBlock),
-    }
+    probe(lock.try_write())
 }
 
 /// Acquires a read lock on `lock`, recovering from poison with a `tracing::error` log.
@@ -50,13 +73,7 @@ pub(crate) fn std_read_guard<'a, T>(
     lock: &'a StdRwLock<T>,
     context: &'static str,
 ) -> StdReadGuard<'a, T> {
-    match lock.read() {
-        Ok(g) => g,
-        Err(poisoned) => {
-            tracing::error!(context = %context, "std rwlock poisoned (read)");
-            poisoned.into_inner()
-        }
-    }
+    recover(lock.read(), context)
 }
 
 /// Acquires a write lock on `lock`, recovering from poison with a `tracing::error` log.
@@ -67,13 +84,7 @@ pub(crate) fn std_write_guard<'a, T>(
     lock: &'a StdRwLock<T>,
     context: &'static str,
 ) -> StdWriteGuard<'a, T> {
-    match lock.write() {
-        Ok(g) => g,
-        Err(poisoned) => {
-            tracing::error!(context = %context, "std rwlock poisoned (write)");
-            poisoned.into_inner()
-        }
-    }
+    recover(lock.write(), context)
 }
 
 /// Release directory guards periodically so a long migration read batch
@@ -102,7 +113,7 @@ pub(crate) fn group_by_shard<T, F: Fn(&T) -> u64>(
     count: usize,
     hash: F,
 ) -> impl Iterator<Item = (usize, WriteGroup<T>)> + use<T, F> {
-    let route = |item: &T| (hash(item) % count as u64) as usize;
+    let route = |item: &T| slot(hash(item), count);
     let len = items.len();
     // A hot batch may use only one slot in a large directory. Probe until
     // the first different slot, then reuse that prefix without hashing twice.
@@ -186,41 +197,61 @@ pub(crate) fn group_by_shard<T, F: Fn(&T) -> u64>(
         )
 }
 
-/// Group borrowed inputs without allocating a separate Vec for each shard.
-/// Prepending positions in reverse preserves input order within a shard (also
-/// the order of lifecycle reads). The slice length is the end-of-list marker.
+// Dense heads and successor links share one allocation. Only wide
+// queries allocate a second array for their routing hashes.
+#[derive(Default)]
+pub(crate) struct ReadLinks {
+    positions: Vec<usize>,
+    hashes: Vec<u64>,
+}
+
+/// Link input positions in reverse so duplicates are visited in request
+/// order within a shard. Save hashes for wide queries such as str slices.
+/// With compact keys rehashing is cheaper than doubling the working set.
+#[inline]
 pub(crate) fn read_groups<K: Hash, S: BuildHasher>(
     keys: &[K],
     count: usize,
     hasher: &S,
-    next: &mut [usize],
-) -> impl Iterator<Item = (usize, impl Iterator<Item = usize>)> {
+    links: &mut ReadLinks,
+) -> impl Iterator<Item = (usize, impl Iterator<Item = (usize, Option<u64>)> + Clone)> {
     let end = keys.len();
-    let mut dense = Vec::new();
+    let wide = const { size_of::<K>() > size_of::<usize>() };
+    let dense_len = if end >= count { count } else { 0 };
+    links.positions.resize(dense_len + end, end);
+    let (dense, next) = links.positions.split_at_mut(dense_len);
+    if wide {
+        links.hashes.resize(end, 0);
+    }
     let mut sparse = HashMap::with_hasher(FxBuildHasher);
-    if end >= count {
-        dense.resize(count, end);
-    } else {
+    if dense.is_empty() {
         sparse.reserve(end);
     }
     for (position, key) in keys.iter().enumerate().rev() {
-        let index = (hasher.hash_one(key) % count as u64) as usize;
+        let hash = hasher.hash_one(key);
+        let index = slot(hash, count);
         let head = if dense.is_empty() {
             sparse.entry(index).or_insert(end)
         } else {
             &mut dense[index]
         };
         next[position] = std::mem::replace(head, position);
+        if wide {
+            links.hashes[position] = hash;
+        }
     }
+    let hashes = &links.hashes;
     let next = &*next;
     dense
-        .into_iter()
+        .iter()
+        .copied()
         .enumerate()
         .filter(move |&(_, head)| head != end)
         .chain(sparse)
         .map(move |(index, head)| {
             let positions =
-                std::iter::successors(Some(head), move |&i| (next[i] != end).then_some(next[i]));
+                std::iter::successors(Some(head), move |&i| (next[i] != end).then_some(next[i]))
+                    .map(move |i| (i, wide.then(|| hashes[i])));
             (index, positions)
         })
 }

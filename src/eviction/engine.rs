@@ -62,11 +62,27 @@ struct Configured<K, V> {
     // should not remove the map's existing unwind traits.
     options: AssertUnwindSafe<EvictionOptions<K, V>>,
     stripes: [RwLock<Stripe<K>>; STRIPES],
+    // Lower bounds for the primary LRU/FIFO rank, in one compact array.
+    // Access and removal can only raise a stripe's minimum. Updating the
+    // bound lazily avoids touching a shared ranking index on every read.
+    rank_floors: [AtomicU64; STRIPES],
+    // Budget checks normally need only these word-sized summaries. The
+    // authoritative u128 totals stay with the entries under their stripe locks.
+    weights: Option<Box<[AtomicUsize; STRIPES]>>,
     entries: AtomicUsize,
     retired_stripes: AtomicU64,
 }
 
 impl<K: Eq, V> Configured<K, V> {
+    // Called under the stripe write guard. A single order across stripes
+    // prevents concurrent writers from both missing the other's publication
+    // in their subsequent budget scans.
+    fn publish_weight(&self, index: usize, weight: u128) {
+        if let Some(weights) = &self.weights {
+            weights[index].store(weight.min(usize::MAX as u128) as usize, Ordering::SeqCst);
+        }
+    }
+
     fn upsert(
         &self,
         stripe: &mut Stripe<K>,
@@ -76,6 +92,12 @@ impl<K: Eq, V> Configured<K, V> {
         stamp: u64,
         replaced: bool,
     ) {
+        // Writers hold this stripe exclusively. A new incarnation may
+        // precede a cached reuse-adjusted stamp, so lower it before insertion.
+        let floor = &self.rank_floors[hash as usize % STRIPES];
+        if stamp < floor.load(Ordering::Relaxed) {
+            floor.store(stamp, Ordering::Relaxed);
+        }
         let bucket = stripe
             .buckets
             .entry(hash)
@@ -114,6 +136,7 @@ impl<K: Eq, V> Configured<K, V> {
             stripe.weight += weight as u128;
             self.entries.fetch_add(1, Ordering::Relaxed);
         }
+        self.publish_weight(hash as usize % STRIPES, stripe.weight);
     }
 
     fn erase<Q: Eq + ?Sized>(&self, stripe: &mut Stripe<K>, hash: u64, key: &Q) -> Option<Arc<K>>
@@ -128,7 +151,7 @@ impl<K: Eq, V> Configured<K, V> {
         });
         if let Some(entry) = removed {
             stripe.weight -= entry.weight as u128;
-
+            self.publish_weight(hash as usize % STRIPES, stripe.weight);
             self.entries.fetch_sub(1, Ordering::Relaxed);
             if stripe.buckets.get(&hash).is_some_and(Vec::is_empty) {
                 stripe.buckets.remove(&hash);
@@ -402,8 +425,12 @@ impl<K, V> LifecycleState<K, V> {
         options.validate()?;
         self.configured
             .set(Box::new(Configured {
+                weights: options
+                    .memory_budget()
+                    .map(|_| Box::new(std::array::from_fn(|_| AtomicUsize::new(0)))),
                 options: AssertUnwindSafe(options),
                 stripes: std::array::from_fn(|_| RwLock::new(Stripe::default())),
+                rank_floors: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
                 entries: AtomicUsize::new(0),
                 retired_stripes: AtomicU64::new(0),
             }))
@@ -521,6 +548,23 @@ impl<K, V> LifecycleState<K, V> {
 
     fn exact_weight(&self) -> u128 {
         self.configured.get().map_or(0, |configured| {
+            // As with the old sequential lock scan, an ordinary sample can
+            // overlap writes. Exclusive routing pins every stripe for eviction.
+            if let Some(weights) = &configured.weights {
+                return weights
+                    .iter()
+                    .enumerate()
+                    .map(|(i, counter)| match counter.load(Ordering::SeqCst) {
+                        usize::MAX => {
+                            configured.stripes[i]
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .weight
+                        }
+                        n => n as u128,
+                    })
+                    .sum();
+            }
             configured
                 .stripes
                 .iter()
@@ -871,16 +915,36 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         let epoch = self.epoch.load(Ordering::Acquire);
         let mut minimum = None;
         let mut best_rank = None;
-        for stripe in &configured.stripes {
+        // Only the configured policy can refresh its bounds. A different
+        // order (evict_lru on FIFO) and LFU require the ordinary full scan.
+        let indexed = policy != CapacityPolicy::Lfu && configured.options.policy() == policy;
+        let floors = &configured.rank_floors;
+        let first = if indexed {
+            (0..STRIPES)
+                .min_by_key(|&i| floors[i].load(Ordering::Relaxed))
+                .unwrap()
+        } else {
+            0
+        };
+        for offset in 0..STRIPES {
+            let i = (first + offset) % STRIPES;
+            let floor = &floors[i];
+            if indexed && best_rank.is_some_and(|(best, _, _)| floor.load(Ordering::Relaxed) > best)
+            {
+                continue;
+            }
+            let stripe = &configured.stripes[i];
+            let mut lowest = u64::MAX;
             let stripe = stripe.read().unwrap_or_else(|e| e.into_inner());
             for (&hash, bucket) in &stripe.buckets {
                 for entry in bucket {
                     // FIFO ignores recency and frequency. Skip their atomic
                     // loads when the insertion time already rules out a win.
-                    if policy == CapacityPolicy::Fifo
-                        && best_rank.is_some_and(|(age, _, _)| age < entry.inserted)
-                    {
-                        continue;
+                    if policy == CapacityPolicy::Fifo {
+                        lowest = lowest.min(entry.inserted);
+                        if best_rank.is_some_and(|(age, _, _)| age < entry.inserted) {
+                            continue;
+                        }
                     }
                     let accessed = entry.accessed.load(Ordering::Relaxed);
                     let frequency = entry.frequency.load(Ordering::Relaxed);
@@ -892,6 +956,7 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
                         frequency,
                         entry.incarnation,
                     );
+                    lowest = lowest.min(rank.0);
                     if best_rank.is_none_or(|best| rank < best) {
                         best_rank = Some(rank);
                         minimum = Some(EvictionCandidate {
@@ -906,6 +971,9 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
                         });
                     }
                 }
+            }
+            if indexed {
+                floor.store(lowest, Ordering::Relaxed);
             }
         }
         minimum
@@ -993,6 +1061,7 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
         });
         if let Some(entry) = removed {
             stripe.weight -= entry.weight as u128;
+            configured.publish_weight(candidate.hash as usize % STRIPES, stripe.weight);
             stripe.retired.push(entry.key);
             configured.entries.fetch_sub(1, Ordering::Relaxed);
             configured.retired_stripes.fetch_or(
@@ -1069,6 +1138,16 @@ impl<K: Eq + Hash + Clone, V> LifecycleState<K, V> {
             if !replacement.retired.is_empty() {
                 retired_stripes |= 1_u64 << index;
             }
+            // Recovered entries can inherit any earlier insertion stamp.
+            configured.rank_floors[index].store(
+                if replacement.buckets.is_empty() {
+                    u64::MAX
+                } else {
+                    0
+                },
+                Ordering::Relaxed,
+            );
+            configured.publish_weight(index, replacement.weight);
             **guard = replacement;
         }
         configured.entries.store(count, Ordering::Relaxed);
@@ -1448,6 +1527,59 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_single_victims_match_full_order_across_repair_and_overrides() {
+        for policy in [
+            CapacityPolicy::Lru,
+            CapacityPolicy::Fifo,
+            CapacityPolicy::Lfu,
+        ] {
+            let state = LifecycleState::<usize, usize>::new();
+            state
+                .configure(
+                    EvictionOptions::new(EvictionConfig {
+                        max_entries: Some(128),
+                        background_enabled: false,
+                        ..Default::default()
+                    })
+                    .with_lru_reuse_window(256)
+                    .with_policy(policy),
+                )
+                .unwrap();
+            let mut present = std::collections::BTreeSet::new();
+            for i in 0..1000 {
+                let key = (i * 179) % 431;
+                let replaced = !present.insert(key);
+                state.record_insert(state.prepare_insert(&key, &key), replaced);
+                if i % 4 == 0 {
+                    state.record_read(&key, true);
+                }
+                if i % 7 == 0 {
+                    let removed = (i * 13) % 431;
+                    if present.remove(&removed) {
+                        state.record_remove(&removed);
+                    }
+                }
+                if i % 113 == 0 {
+                    state.mark_dirty();
+                    repair(&state, present.iter().map(|&k| (k, k)).collect());
+                }
+                if present.len() > 128 {
+                    let order = if i % 19 == 0 {
+                        CapacityPolicy::Lru
+                    } else {
+                        policy
+                    };
+                    let candidate = state.minimum_candidate(order).unwrap();
+                    let full = state.candidates(order, None);
+                    assert_eq!(candidate.key, full[0].key);
+                    assert!(present.remove(&candidate.key));
+                    state.record_eviction(&candidate);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn minimum_candidate_matches_full_policy_order_after_accesses_and_replacements() {
         let state = state(CapacityPolicy::Lru);
         assert!(state.minimum_candidate(CapacityPolicy::Lru).is_none());
@@ -1582,6 +1714,65 @@ mod tests {
         ticket.finish();
         repair(&state, vec![("a".to_owned(), 0), ("b".to_owned(), 0)]);
         assert_eq!(ordered(&state, CapacityPolicy::Fifo), ["a", "b"]);
+    }
+
+    #[test]
+    fn ordinary_budget_sampling_does_not_wait_on_unrelated_metadata() {
+        let state = LifecycleState::<usize, usize>::new();
+        state
+            .configure(
+                EvictionOptions::new(EvictionConfig {
+                    background_enabled: false,
+                    ..Default::default()
+                })
+                .with_memory_budget(3, |_, v| *v),
+            )
+            .unwrap();
+        state.record_insert(state.prepare_insert(&1, &7), false);
+        let stripe = (FxBuildHasher.hash_one(1usize) as usize + 1) % STRIPES;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = state.configured.get().unwrap().stripes[stripe]
+                .write()
+                .unwrap();
+            scope.spawn(|| tx.send(state.excess_weight()).unwrap());
+            let observed = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            assert_eq!(observed, Ok(4));
+        });
+    }
+
+    #[test]
+    fn same_stripe_saturated_weight_survives_replacement_removal_and_repair() {
+        let state = LifecycleState::<usize, usize>::new();
+        state
+            .configure(
+                EvictionOptions::new(EvictionConfig {
+                    background_enabled: false,
+                    ..Default::default()
+                })
+                .with_memory_budget(9, |_, w| *w),
+            )
+            .unwrap();
+        let first = 7usize;
+        let second = (8..5000)
+            .find(|k| {
+                FxBuildHasher.hash_one(k) as usize % STRIPES
+                    == FxBuildHasher.hash_one(first) as usize % STRIPES
+            })
+            .unwrap();
+        state.record_insert(state.prepare_insert(&first, &usize::MAX), false);
+        state.record_insert(state.prepare_insert(&second, &11), false);
+        assert_eq!(state.exact_weight(), usize::MAX as u128 + 11);
+        state.record_insert(state.prepare_insert(&first, &3), true);
+        assert_eq!(state.excess_weight(), 5);
+        state.record_remove(&second);
+        assert_eq!(state.total_weight(), 3);
+        repair(&state, vec![(first, 13), (second, 17)]);
+        assert_eq!(state.excess_weight(), 21);
+        let candidate = state.minimum_candidate(CapacityPolicy::Lru).unwrap();
+        state.record_eviction(&candidate);
+        assert_eq!(state.total_weight(), 30 - candidate.weight);
     }
 
     #[test]

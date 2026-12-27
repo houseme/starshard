@@ -26,6 +26,9 @@ fn snapshots_of_metrics_export_without_user_keys_or_process_local_timestamps() {
         let locks = to_value(map.lock_profile_details()).unwrap();
         assert!(!locks.as_array().unwrap().is_empty());
         assert!(!locks.to_string().contains("not-a-metric-label"));
+        let waits = to_value(map.lock_wait_breakdown()).unwrap();
+        assert!(!waits.to_string().contains("not-a-metric-label"));
+        assert!(waits.as_array().unwrap().len() <= 20);
         assert_eq!(to_value(map.lock_profiles()).unwrap()[0]["writes"], 1);
     }
     map.start_rebalance_online(3).unwrap();

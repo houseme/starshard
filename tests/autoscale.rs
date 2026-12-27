@@ -395,3 +395,22 @@ fn migration_headroom_filters_growth_and_restarts_debounce() {
     );
     assert_eq!(map.shard_count(), 4);
 }
+
+#[test]
+fn opt_in_scaler_uses_shared_batches() {
+    let map = ShardedHashMap::new(4);
+    map.batch_insert((0..128).map(|i| (i, i)));
+    let mut scaler = AutoScaler::new(map.clone(), config()).unwrap();
+    scaler.set_rebalance_mode(starshard::RebalanceMode::Shared);
+    scaler.set_enabled(true);
+    let sample = clock();
+    scaler
+        .tick(sample(0))
+        .unwrap()
+        .worker
+        .unwrap_or_else(|| scaler.tick(sample(1)).unwrap().worker.unwrap())
+        .join()
+        .unwrap();
+    assert!(map.rebalance_timings().shared_batches > 0);
+    assert_eq!(map.shard_count(), 7);
+}

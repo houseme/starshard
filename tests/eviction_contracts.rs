@@ -44,6 +44,38 @@ fn map(policy: CapacityPolicy, limit: Option<usize>) -> Map {
     .unwrap()
 }
 
+#[test]
+fn migrating_overwrite_accounts_for_weight_once_and_survives_weigher_panic() {
+    let map = Map::try_with_manual_eviction(
+        4,
+        Identity::default(),
+        SnapshotMode::Cached,
+        options(CapacityPolicy::Lru, None).with_memory_budget(100, |_, value| {
+            assert_ne!(*value, 99, "injected weigher failure");
+            *value as usize
+        }),
+    )
+    .unwrap();
+    map.insert(1, 10);
+    map.start_rebalance_online(1).unwrap();
+    map.try_reserve(16).unwrap();
+    let before = map.shared_snapshot();
+    let version = map.snapshot_view().version();
+    assert!(catch_unwind(AssertUnwindSafe(|| map.insert(1, 99))).is_err());
+    assert_eq!(map.get(&1), Some(10));
+    assert_eq!(map.snapshot_view().version(), version);
+    assert_eq!(map.insert(1, 11), Some(10));
+    assert_eq!(map.insert(1, 12), Some(11));
+    assert_eq!(map.insert(2, 5), None);
+    map.advance_rebalance(4);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.snapshot_view().version(), version + 3);
+    assert_eq!(before.as_slice(), &[(1, 10)]);
+    assert_eq!(map.metrics_snapshot().total_inserts, 4);
+    let stats = map.eviction_runtime_stats();
+    assert_eq!((stats.tracked_entries, stats.estimated_weight), (2, 17));
+}
+
 #[cfg(feature = "advanced")]
 fn assert_combined_metrics(metrics: starshard::MetricsStats) {
     assert_eq!(metrics.total_inserts, 7);

@@ -187,7 +187,7 @@ pub mod advanced;
 #[cfg(feature = "advanced")]
 mod profiling;
 #[cfg(feature = "advanced")]
-pub use profiling::{LockAccess, LockProfileDetail, LockTarget};
+pub use profiling::{LockAccess, LockClass, LockProfileDetail, LockTarget, LockWaitBreakdown};
 
 /// Opt-in load-based recommendations and supervised resizing.
 #[cfg(feature = "advanced")]
@@ -245,8 +245,8 @@ pub use error::{ShardCountError, WouldBlock};
 pub use rebalance::AsyncRebalanceHandle;
 pub(crate) use rebalance::RebalanceTracker;
 pub use rebalance::{
-    RebalanceBatchReport, RebalanceError, RebalanceHandle, RebalanceOptions, RebalanceOutcome,
-    RebalanceReport, RebalanceStatus, RebalanceTelemetry,
+    RebalanceBatchReport, RebalanceError, RebalanceHandle, RebalanceMode, RebalanceOptions,
+    RebalanceOutcome, RebalanceReport, RebalanceStatus, RebalanceTelemetry, RebalanceTimings,
 };
 pub use snapshot::{RetainedStats, SnapshotChange, SnapshotView};
 pub use types::{DEFAULT_SHARDS, MAX_SHARDS, ShardStats, SnapshotMode};
@@ -265,6 +265,7 @@ where
 {
     snapshot_mode: SnapshotMode,
     shards: StdShardVecArc<K, V, S>,
+    points: core::types::PointRoutes<K, V, S>,
     routing_lock: core::types::StdRouting<K, V, S>,
     snapshot_build_lock: Arc<StdMutex<()>>,
     previous_shards: Arc<StdRwLock<Option<crate::core::StdShardVec<K, V, S>>>>,
@@ -287,7 +288,7 @@ where
 mod core;
 mod entry;
 
-pub use entry::{Entry, OccupiedEntry, VacantEntry};
+pub use entry::{Entry, EntryAction, OccupiedEntry, VacantEntry};
 
 /* ---------------------- Serde for ShardedHashMap ------------------------ */
 

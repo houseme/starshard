@@ -132,6 +132,7 @@ pub struct AutoScaler<M> {
     pending_target: usize,
     streak: usize,
     copy_bytes_per_entry: usize,
+    mode: crate::RebalanceMode,
 }
 
 impl<M> AutoScaler<M> {
@@ -163,6 +164,7 @@ impl<M> AutoScaler<M> {
             pending_target: 0,
             streak: 0,
             copy_bytes_per_entry: 0,
+            mode: Default::default(),
         })
     }
 
@@ -173,6 +175,12 @@ impl<M> AutoScaler<M> {
             self.streak = 0;
             self.enabled = enabled;
         }
+    }
+
+    /// Select the routing strategy for future workers. An existing worker
+    /// keeps its original strategy.
+    pub fn set_rebalance_mode(&mut self, mode: crate::RebalanceMode) {
+        self.mode = mode;
     }
 
     /// Reserve estimated per-entry copying headroom in the admission check
@@ -292,6 +300,7 @@ where
             worker = self.map.spawn_rebalance_if_idle(
                 target,
                 self.config.rebalance.clone(),
+                self.mode,
                 Some(layout.generation),
             )?;
             if worker.is_none() {
@@ -335,6 +344,7 @@ where
                 .spawn_rebalance_if_idle(
                     target,
                     self.config.rebalance.clone(),
+                    self.mode,
                     Some(layout.generation),
                 )
                 .await?;

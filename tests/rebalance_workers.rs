@@ -655,3 +655,70 @@ async fn uniform_async_bounded_migration_reserves_empty_targets_without_value_cl
         );
     }
 }
+
+#[test]
+fn foreground_shared_resize_resumes_and_finishes_both_layouts() {
+    use starshard::RebalanceMode::Shared;
+    let map = map(3);
+    map.batch_insert((0..128).map(|i| (i, i)));
+    let before = map.snapshot_view();
+    map.start_rebalance_online(5).unwrap();
+    assert!(map.pause_rebalance());
+    assert!(
+        map.rebalance_to_with_mode(starshard::MAX_SHARDS + 1, Default::default(), Shared)
+            .is_err()
+    );
+    assert!(map.rebalance_telemetry().paused);
+    let options = RebalanceOptions {
+        batch_size: 7,
+        ..Default::default()
+    };
+    let report = map.rebalance_to_with_mode(2, options, Shared).unwrap();
+    assert_eq!(
+        (report.from_shards, report.to_shards, report.moved_entries),
+        (5, 2, 256)
+    );
+    assert!(map.rebalance_timings().shared_batches >= 19);
+    assert!(map.rebalance_telemetry().complete);
+    assert_eq!(map.snapshot_view().diff(&before).count(), 0);
+    assert_eq!(
+        map.rebalance_to_with_mode(2, Default::default(), Shared)
+            .unwrap()
+            .moved_entries,
+        0
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn cancelling_foreground_shared_resize_leaves_a_resumable_generation() {
+    use starshard::{AsyncShardedHashMap, RebalanceMode::Shared, SnapshotMode};
+    use std::task::{Context, Waker};
+    let map = AsyncShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+    map.batch_insert((0..128).map(|i| (i, i))).await;
+    let before = map.snapshot_view().await;
+    let options = RebalanceOptions {
+        batch_size: 3,
+        ..Default::default()
+    };
+    tokio::task::yield_now().await;
+    {
+        let mut resize = std::pin::pin!(map.rebalance_to_with_mode(7, options.clone(), Shared));
+        assert!(
+            resize
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(map.rebalance_status().state, "migrating");
+    assert!(map.pause_rebalance().await);
+    assert_eq!(map.insert(0, 42).await, Some(0));
+    map.rebalance_to_with_mode(7, options, Shared)
+        .await
+        .unwrap();
+    assert!(map.rebalance_telemetry().complete);
+    assert!(map.rebalance_timings().shared_batches > 0);
+    assert_eq!(map.snapshot_view().await.diff(&before).count(), 1);
+    assert_eq!(map.get(&0).await, Some(42));
+}

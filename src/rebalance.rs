@@ -1,8 +1,63 @@
 //! Rebalance configuration, progress, telemetry, and supervised worker handles.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+
+/// Routing strategy for foreground or supervised resizing. Manual advancement can switch
+/// between the two protocols at any committed batch boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RebalanceMode {
+    /// Pin the layout exclusively for each bounded batch.
+    #[default]
+    Exclusive,
+    /// Move entries under shared routing, then retire empty slots exclusively.
+    Shared,
+}
+
+/// Cumulative wall-clock samples for one generation. Concurrent assistants
+/// contribute separately, so the sum can exceed generation wall time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
+pub struct RebalanceTimings {
+    /// Layout generation these counters belong to.
+    pub generation: u64,
+    /// Batches committing moves under shared routing.
+    pub shared_batches: usize,
+    /// Exclusive batches including retirement and staged replacement.
+    pub exclusive_batches: usize,
+    /// Time waiting for routing and the Tokio migration serializer.
+    pub wait_ns: u64,
+    /// Time holding shared routing, including waiting on data locks.
+    pub shared_ns: u64,
+    /// Time holding exclusive routing.
+    pub exclusive_ns: u64,
+    /// Sum of wait, shared and exclusive intervals.
+    pub total_ns: u64,
+    /// Longest shared interval, including source preparation.
+    pub max_shared_ns: u64,
+    /// Longest routing wait for one batch, including upgrades.
+    pub max_wait_ns: u64,
+    /// Longest complete batch, measured through commitment.
+    pub max_total_ns: u64,
+}
+
+impl RebalanceTimings {
+    fn record(&mut self, mode: RebalanceMode, wait: u64, shared: u64, exclusive: u64) {
+        match mode {
+            RebalanceMode::Shared => self.shared_batches += 1,
+            RebalanceMode::Exclusive => self.exclusive_batches += 1,
+        }
+        let total = wait.saturating_add(shared).saturating_add(exclusive);
+        self.wait_ns = self.wait_ns.saturating_add(wait);
+        self.shared_ns = self.shared_ns.saturating_add(shared);
+        self.exclusive_ns = self.exclusive_ns.saturating_add(exclusive);
+        self.total_ns = self.total_ns.saturating_add(total);
+        self.max_wait_ns = self.max_wait_ns.max(wait);
+        self.max_shared_ns = self.max_shared_ns.max(shared);
+        self.max_total_ns = self.max_total_ns.max(total);
+    }
+}
 
 /// Rebalance execution options.
 #[derive(Clone, Debug)]
@@ -92,9 +147,9 @@ pub struct RebalanceTelemetry {
     pub total_shards: usize,
     /// Published batches, including partially committed batches that unwind.
     pub batches: usize,
-    /// Most recent routing guard interval, including shared batches.
+    /// Most recent exclusive interval, zero for a shared move.
     pub last_pause_ns: u64,
-    /// Maximum routing guard interval, including shared batches.
+    /// Maximum exclusive routing interval.
     pub max_pause_ns: u64,
     /// Batches that exceeded their requested time budget.
     pub budget_overruns: usize,
@@ -184,6 +239,7 @@ struct Progress {
     started: Option<Instant>,
     worker_generation: Option<u64>,
     telemetry: RebalanceTelemetry,
+    timings: RebalanceTimings,
 }
 
 impl Progress {
@@ -201,6 +257,9 @@ impl Progress {
 #[derive(Debug)]
 pub(crate) struct RebalanceTracker {
     state: Mutex<Progress>,
+    // One load decides whether point operations can bypass routing.
+    // Independent owners must not clear each other's bits.
+    routing_flags: AtomicU8,
     // Profiling must not serialize every shard acquisition on the tracker mutex.
     #[cfg(feature = "advanced")]
     pub(crate) generation: std::sync::atomic::AtomicU64,
@@ -209,9 +268,35 @@ pub(crate) struct RebalanceTracker {
     notified: tokio::sync::Notify,
 }
 impl RebalanceTracker {
+    pub(crate) const PUBLISHED: u8 = 1;
+    #[cfg(feature = "async")]
+    pub(crate) const PUBLISHING: u8 = 2;
+    #[cfg(feature = "advanced")]
+    pub(crate) const PROFILING: u8 = 4;
+
+    pub(crate) fn set_flag(&self, mask: u8, enabled: bool) {
+        if enabled {
+            self.routing_flags.fetch_or(mask, Ordering::Release);
+        } else {
+            self.routing_flags.fetch_and(!mask, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn plain(&self) -> bool {
+        self.routing_flags.load(Ordering::Acquire) == 0
+    }
+
+    #[cfg(feature = "advanced")]
+    #[inline]
+    pub(crate) fn profiling(&self) -> bool {
+        self.routing_flags.load(Ordering::Acquire) & Self::PROFILING != 0
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(Progress::default()),
+            routing_flags: AtomicU8::new(0),
             #[cfg(feature = "advanced")]
             generation: std::sync::atomic::AtomicU64::new(0),
             changed: Condvar::new(),
@@ -230,6 +315,10 @@ impl RebalanceTracker {
         self.generation.store(generation, Ordering::Relaxed);
         state.migrating = true;
         state.started = Some(Instant::now());
+        state.timings = RebalanceTimings {
+            generation,
+            ..Default::default()
+        };
         state.telemetry = RebalanceTelemetry {
             generation,
             from_shards: from,
@@ -258,6 +347,10 @@ impl RebalanceTracker {
         self.generation.store(generation, Ordering::Relaxed);
         state.migrating = false;
         state.started = None;
+        state.timings = RebalanceTimings {
+            generation,
+            ..Default::default()
+        };
         state.telemetry = RebalanceTelemetry {
             generation,
             from_shards: from,
@@ -273,20 +366,39 @@ impl RebalanceTracker {
             complete: true,
             ..RebalanceTelemetry::default()
         };
+        state
+            .timings
+            .record(RebalanceMode::Exclusive, 0, 0, elapsed);
         drop(state);
         self.wake();
     }
-    fn record_batch(&self, generation: u64, budget: u64, report: &RebalanceBatchReport) {
+    pub(crate) fn timings(&self) -> RebalanceTimings {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).timings
+    }
+    fn record_batch(
+        &self,
+        generation: u64,
+        budget: u64,
+        report: &RebalanceBatchReport,
+        clock: &BatchClock,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.telemetry.generation != generation {
             return;
         }
+        let (shared, exclusive) = match clock.mode {
+            RebalanceMode::Shared => (report.elapsed_ns, 0),
+            RebalanceMode::Exclusive => (clock.probe_ns, report.elapsed_ns),
+        };
+        state
+            .timings
+            .record(clock.mode, clock.wait_ns, shared, exclusive);
         let telemetry = &mut state.telemetry;
         telemetry.moved_entries += report.moved_entries;
         telemetry.completed_shards += report.completed_shards;
         telemetry.batches += 1;
-        telemetry.last_pause_ns = report.elapsed_ns;
-        telemetry.max_pause_ns = telemetry.max_pause_ns.max(report.elapsed_ns);
+        telemetry.last_pause_ns = exclusive;
+        telemetry.max_pause_ns = telemetry.max_pause_ns.max(exclusive);
         telemetry.budget_overruns += usize::from(budget != 0 && report.elapsed_ns > budget);
         if report.complete {
             state.finish();
@@ -411,12 +523,38 @@ impl RebalanceTracker {
     }
 }
 
+pub(crate) struct BatchClock {
+    since: Instant,
+    wait_ns: u64,
+    probe_ns: u64,
+    mode: RebalanceMode,
+}
+impl BatchClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            wait_ns: 0,
+            probe_ns: 0,
+            mode: RebalanceMode::Exclusive,
+        }
+    }
+    pub(crate) fn acquired(&mut self, mode: RebalanceMode) {
+        self.wait_ns = self.wait_ns.saturating_add(elapsed_ns(self.since));
+        self.since = Instant::now();
+        self.mode = mode;
+    }
+    pub(crate) fn upgrade(&mut self) {
+        self.probe_ns = elapsed_ns(self.since);
+        self.since = Instant::now();
+    }
+}
+
 /// Publish progress once before routing unlock, even during unwinding or
 /// Tokio cancellation. Only the owner of exclusive routing advances the cursor.
 pub(crate) struct BatchTimer<'a> {
     tracker: &'a RebalanceTracker,
     generation: u64,
-    started: Instant,
+    clock: BatchClock,
     pub(crate) report: &'a mut RebalanceBatchReport,
     budget: u64,
 }
@@ -426,26 +564,27 @@ impl<'a> BatchTimer<'a> {
         generation: u64,
         budget: u64,
         report: &'a mut RebalanceBatchReport,
+        clock: BatchClock,
     ) -> Self {
         Self {
             tracker,
             generation,
-            started: Instant::now(),
+            clock,
             report,
             budget,
         }
     }
 
     pub(crate) fn expired(&self) -> bool {
-        self.budget != 0 && elapsed_ns(self.started) >= self.budget
+        self.budget != 0 && elapsed_ns(self.clock.since) >= self.budget
     }
 }
 impl Drop for BatchTimer<'_> {
     fn drop(&mut self) {
         // The caller, telemetry and adaptive worker must see the same interval.
-        self.report.elapsed_ns = elapsed_ns(self.started);
+        self.report.elapsed_ns = elapsed_ns(self.clock.since);
         self.tracker
-            .record_batch(self.generation, self.budget, self.report);
+            .record_batch(self.generation, self.budget, self.report, &self.clock);
     }
 }
 
@@ -554,7 +693,13 @@ pub(crate) struct MigrationBatch<K, V, S> {
     pub(crate) pending: Vec<K>,
     retired_keys: Vec<K>,
     retired_values: Vec<V>,
-    retired_maps: Vec<hashbrown::HashMap<K, V, S>>,
+    retired_maps: Vec<crate::core::types::ShardTable<K, V, S>>,
+}
+
+pub(crate) struct Route {
+    pub(crate) destination: usize,
+    hash: u64,
+    from: usize,
 }
 
 impl<K, V, S> MigrationBatch<K, V, S>
@@ -576,7 +721,7 @@ where
     #[must_use]
     pub(crate) fn prepare(
         &mut self,
-        source: &hashbrown::HashMap<K, V, S>,
+        source: &crate::core::types::ShardTable<K, V, S>,
         remaining: usize,
         timer: &BatchTimer<'_>,
         control: Option<&WorkerControl>,
@@ -604,17 +749,91 @@ where
         true
     }
 
-    pub(crate) fn discard_one(&mut self) {
-        self.retired_keys
-            .push(self.pending.pop().expect("prepared key"));
+    // Group the prepared window without holding either data lock. Splitting
+    // into small runs amortizes lock traffic without monopolizing hot shards.
+    pub(crate) fn group_targets(&mut self, hasher: &S, count: usize) -> Vec<Route> {
+        let mut routes: Vec<_> = self
+            .pending
+            .iter()
+            .enumerate()
+            .map(|(from, key)| {
+                let hash = hasher.hash_one(key);
+                Route {
+                    destination: (hash % count as u64) as usize,
+                    hash,
+                    from,
+                }
+            })
+            .collect();
+        routes.sort_unstable_by_key(|route| route.destination);
+        // Apply each permutation cycle once. Large keys stay in the original
+        // allocation and the cached hashes remain aligned with pending.pop().
+        for start in 0..routes.len() {
+            let mut to = start;
+            while routes[to].from != start {
+                let from = routes[to].from;
+                self.pending.swap(to, from);
+                routes[to].from = to;
+                to = from;
+            }
+            routes[to].from = to;
+        }
+        routes
+    }
+
+    pub(crate) fn move_run(
+        &mut self,
+        active: &mut crate::core::types::ShardData<K, V, S>,
+        source: &mut crate::core::types::ShardData<K, V, S>,
+        reserve: usize,
+        routes: &[Route],
+        timer: &mut BatchTimer<'_>,
+        control: Option<&WorkerControl>,
+    ) {
+        for route in routes.iter().rev() {
+            if control.is_some_and(WorkerControl::cancelled) {
+                break;
+            }
+            timer.report.moved_entries +=
+                usize::from(self.move_one(active, source, reserve, route.hash));
+            if timer.expired() {
+                timer.report.budget_exhausted = true;
+                break;
+            }
+        }
     }
 
     pub(crate) fn move_one(
         &mut self,
-        active: &mut hashbrown::HashMap<K, V, S>,
-        source: &mut hashbrown::HashMap<K, V, S>,
+        active: &mut crate::core::types::ShardData<K, V, S>,
+        source: &mut crate::core::types::ShardData<K, V, S>,
         reserve: usize,
-    ) {
+        hash: u64,
+    ) -> bool {
+        use hashbrown::hash_map::RawEntryMut;
+        let key = self.pending.pop().expect("selected a prepared key");
+        // A foreground promotion or removal can beat a shared assistant.
+        // Avoid detaching a retained Cow table on such misses.
+        if source.is_retained() && crate::core::helpers::lookup(source, &key, hash).is_none() {
+            self.retired_keys.push(key);
+            return false;
+        }
+        let source = &mut **source;
+        let source = match source
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(crate::core::types::table_hash(hash), &key)
+        {
+            RawEntryMut::Occupied(entry) => entry,
+            RawEntryMut::Vacant(_) => {
+                // A cloned shard builder can have a different seed.
+                let RawEntryMut::Occupied(entry) = source.raw_entry_mut().from_key(&key) else {
+                    self.retired_keys.push(key);
+                    return false;
+                };
+                entry
+            }
+        };
+        let active = &mut **active;
         // Only empty targets can grow without hashing resident keys.
         if active.capacity() == 0 {
             active.reserve(reserve);
@@ -630,10 +849,6 @@ where
 
         // The occupied handle borrows only the source map. Reuse the prepared
         // key as the destination key, with no further user Hash/Eq after removal.
-        let key = self.pending.pop().expect("selected a prepared key");
-        let hashbrown::hash_map::EntryRef::Occupied(source) = source.entry_ref(&key) else {
-            unreachable!("routing and shard locks pin the selected source key");
-        };
         let destination = staged.as_mut().unwrap_or(&mut *active).entry(key);
         if matches!(destination, hashbrown::hash_map::Entry::Occupied(_)) {
             self.retired_values.reserve(1);
@@ -650,6 +865,7 @@ where
                 .push(std::mem::replace(active, replacement));
         }
         self.retired_keys.push(retired_key);
+        true
     }
 }
 
@@ -671,7 +887,13 @@ mod tests {
                         let generation = tracker.telemetry().generation;
                         for _ in 0..total {
                             let mut report = RebalanceBatchReport::default();
-                            let batch = BatchTimer::new(&tracker, generation, 0, &mut report);
+                            let batch = BatchTimer::new(
+                                &tracker,
+                                generation,
+                                0,
+                                &mut report,
+                                BatchClock::new(),
+                            );
                             batch.report.completed_shards = 1;
                         }
                         tracker.finish();

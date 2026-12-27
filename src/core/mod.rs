@@ -11,8 +11,38 @@
 
 use super::*;
 
+// Routing already pins the stable layout. A fully initialized directory
+// cannot require a lazy write, so dense batches can borrow all handles under
+// one guard. Otherwise release the directory before waiting for any shard.
+// The lock expression may await on Tokio. No data lock spans two groups.
+macro_rules! for_batch_shards {
+    ($map:expr, $keys:expr, $acquire:expr, |$index:ident,$slot:ident,$positions:ident| $body:block) => {{
+        let count = $map.shard_count();
+        let mut links = helpers::ReadLinks::default();
+        let groups = helpers::read_groups($keys, count, &$map.hasher, &mut links);
+        let directory = if $keys.len() >= count {
+            Some($acquire).filter(|slots| slots.iter().all(Option::is_some))
+        } else {
+            None
+        };
+        for ($index, $positions) in groups {
+            let owned;
+            let $slot = match &directory {
+                Some(slots) => slots[$index].as_ref(),
+                None => {
+                    owned = $acquire[$index].clone();
+                    owned.as_ref()
+                }
+            };
+            $body
+        }
+    }};
+}
+
 pub(crate) mod helpers;
 pub(crate) mod mutation;
+mod shard_lock;
+use shard_lock::ShardLock;
 pub(crate) mod sync_impl;
 mod try_read;
 mod try_write;
