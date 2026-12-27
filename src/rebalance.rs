@@ -790,12 +790,36 @@ where
         timer: &mut BatchTimer<'_>,
         control: Option<&WorkerControl>,
     ) {
+        // Timed runs check their deadline between commits. Both guards stay
+        // held, so unique tables cannot become shared during the run. Keep
+        // the per-key path for untimed batches to limit foreground stalls
+        // and for retained tables to avoid detaching on a raced miss.
+        if timer.budget != 0 && routes.len() > 1 && !source.is_retained() && !active.is_retained() {
+            let source = &mut **source;
+            let mut active = &mut **active;
+            self.commit_run(routes, timer, control, |batch, hash| {
+                let key = batch.pending.pop().expect("selected a prepared key");
+                batch.move_key(&mut active, source, key, reserve, hash)
+            });
+        } else {
+            self.commit_run(routes, timer, control, |batch, hash| {
+                batch.move_one(active, source, reserve, hash)
+            });
+        }
+    }
+
+    fn commit_run(
+        &mut self,
+        routes: &[Route],
+        timer: &mut BatchTimer<'_>,
+        control: Option<&WorkerControl>,
+        mut commit: impl FnMut(&mut Self, u64) -> bool,
+    ) {
         for route in routes.iter().rev() {
             if control.is_some_and(WorkerControl::cancelled) {
                 break;
             }
-            timer.report.moved_entries +=
-                usize::from(self.move_one(active, source, reserve, route.hash));
+            timer.report.moved_entries += usize::from(commit(self, route.hash));
             if timer.expired() {
                 timer.report.budget_exhausted = true;
                 break;
@@ -810,7 +834,6 @@ where
         reserve: usize,
         hash: u64,
     ) -> bool {
-        use hashbrown::hash_map::RawEntryMut;
         let key = self.pending.pop().expect("selected a prepared key");
         // A foreground promotion or removal can beat a shared assistant.
         // Avoid detaching a retained Cow table on such misses.
@@ -818,7 +841,18 @@ where
             self.retired_keys.push(key);
             return false;
         }
-        let source = &mut **source;
+        self.move_key(active, source, key, reserve, hash)
+    }
+
+    fn move_key(
+        &mut self,
+        active: &mut impl std::ops::DerefMut<Target = crate::core::types::ShardTable<K, V, S>>,
+        source: &mut crate::core::types::ShardTable<K, V, S>,
+        key: K,
+        reserve: usize,
+        hash: u64,
+    ) -> bool {
+        use hashbrown::hash_map::RawEntryMut;
         let source = match source
             .raw_entry_mut()
             .from_key_hashed_nocheck(crate::core::types::table_hash(hash), &key)

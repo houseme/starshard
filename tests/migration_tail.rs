@@ -377,6 +377,35 @@ async fn async_shared_worker_cancels_while_paused_and_resumes() {
 }
 
 #[test]
+fn timed_shared_runs_preserve_views_before_and_between_batches() {
+    let map = ShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+    map.batch_insert((0..512).map(|i| (i, i)));
+    let original = map.snapshot_view();
+    map.start_rebalance_online(2).unwrap();
+    let options = RebalanceOptions {
+        batch_size: 64,
+        max_pause_ns: u64::MAX,
+        ..Default::default()
+    };
+    let first = map.advance_rebalance_shared(&options);
+    assert_eq!(first.moved_entries, 64);
+    let partial = map.snapshot_view();
+    assert_eq!(partial.diff(&original).count(), 0);
+    for _ in 0..7 {
+        let batch = map.advance_rebalance_shared(&options);
+        assert_eq!(batch.moved_entries, 64);
+    }
+    assert!(map.advance_rebalance_shared(&options).complete);
+    assert_eq!(map.rebalance_telemetry().moved_entries, 512);
+    assert_eq!(map.snapshot_view().version(), original.version());
+    for i in 0..512 {
+        assert_eq!(map.insert(i, i + 1), Some(i));
+        assert_eq!(partial.get(&i), Some(&i));
+        assert_eq!(original.get(&i), Some(&i));
+    }
+}
+
+#[test]
 fn shared_migration_hashes_each_route_once_before_locking_targets() {
     #[derive(Clone)]
     struct Counted(usize, Arc<AtomicUsize>);
