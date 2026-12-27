@@ -46,6 +46,9 @@ All notable changes to this project will be documented in this file.
 
 ### Performance
 
+- Borrow the source handle during synchronous migration reads. Linux point reads and inserts skip the invalidated stripe directory during migration.
+- Add `map-defaults` to the standalone comparison to measure the library defaults alongside the original feature set.
+
 - Read the Linux point layout and routing flags together and keep striped fallback outside the direct path.
 - Reuse unique Cow tables within timed shared migration runs, retaining per-key cancellation and deadline checks.
 
