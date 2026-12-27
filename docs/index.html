@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="Starshard 是支持同步和 Tokio 异步操作的 Rust 并发哈希表，提供按需分片、原子更新和一致性快照。">
-  <title>Starshard — Rust 并发哈希表</title>
+  <meta name="description" content="Starshard is a concurrent hash map for Rust with sync and Tokio APIs, on-demand shards, atomic updates, and consistent snapshots.">
+  <title>Starshard — Concurrent hash map for Rust</title>
   <link rel="icon" href="assets/mark.svg">
   <link rel="stylesheet" href="assets/style.css">
   <script src="assets/site.js" defer></script>
@@ -26,7 +26,7 @@
         <a href="https://docs.rs/starshard/"><span>API 文档</span><span lang="en">API docs</span> ↗</a>
       </nav>
       <div class="tools">
-        <a id="language" href="?lang=en"><svg><use href="#globe"/></svg><span>English</span><span lang="en">中文</span></a>
+        <a id="language" href="?lang=zh"><svg><use href="#globe"/></svg><span>English</span><span lang="en">中文</span></a>
         <a class="github" href="https://github.com/houseme/starshard" aria-label="GitHub">
           <svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1.1-.8.1-.8.1-.8 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.2-3.1 0 0 1-.4 3.3 1.2a11.5 11.5 0 0 1 5.9 0c2.3-1.6 3.3-1.2 3.3-1.2.7 1.6.3 2.8.1 3.1.8.8 1.3 1.9 1.3 3.2 0 4.5-2.8 5.5-5.4 5.8.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.7 11.7 0 0 0 12 .6Z"/></svg>
           <b>GitHub</b>
@@ -37,7 +37,7 @@
   <main id="home">
     <section class="hero wrap">
       <div class="intro">
-        <a class="version" href="https://github.com/houseme/starshard/blob/2.5.0/CHANGELOG.md">v2.5.0 <span>版本说明</span><span lang="en">Release notes</span> ›</a>
+        <a class="version" href="https://crates.io/crates/starshard"><span>最新稳定版</span><span lang="en">Latest stable release</span> ›</a>
         <h1>Starshard</h1>
         <h2><span>面向 Rust 的并发哈希表</span><span lang="en">Concurrent hash map for Rust</span></h2>
         <p><span>支持同步和 Tokio 异步操作。按需分配分片，原子更新单个键，在线调整分片数量时也能获取一致性快照。</span><span lang="en">Use sync or Tokio APIs to update keys atomically. Allocate shards on demand and take consistent snapshots, even while resizing.</span></p>
@@ -107,7 +107,7 @@ cargo add tokio --features macros,rt</pre>
       <aside>
         <div class="guide-heading">
           <h2><span>使用指南</span><span lang="en">User guide</span></h2>
-          <a id="guide-language" href="?lang=en#guide"><span>English</span><span lang="en">中文</span></a>
+          <a id="guide-language" href="?lang=zh#guide"><span>English</span><span lang="en">中文</span></a>
         </div>
         <div class="topics">
           <a href="#flags"><small>01</small><span>功能开关</span><span lang="en">Cargo features</span></a>
@@ -336,7 +336,7 @@ cargo bench --locked --all-features --bench bench_main -- snapshot_rebuild</pre>
           <h3><span>开发版功能与使用边界</span><span lang="en">Features in the development checkout</span></h3>
           <dl>
             <dt><span>使用本地源码</span><span lang="en">Use a local checkout</span></dt>
-            <dd><span>以下内容基于当前开发代码，不属于 2.5.0 标签。请在 Cargo.toml 中通过本地 <code>path</code> 引入对应源码，并按需开启功能。</span><span lang="en">The following APIs are in the development checkout, outside the 2.5.0 tag. Use a local <code>path</code> dependency in Cargo.toml and enable the relevant features.</span></dd>
+            <dd><span>以下 API 基于开发分支，可能尚未发布到稳定版。请在 Cargo.toml 中通过本地 <code>path</code> 引入对应源码，并按需开启功能。</span><span lang="en">These APIs may be ahead of the latest stable release. Use a local <code>path</code> dependency in Cargo.toml and enable the relevant features.</span></dd>
             <dt><span>即时访问</span><span lang="en">Immediate access</span></dt>
             <dd><span><code>try_get</code> 返回 <code>Ok(None)</code> 表示键缺失，<code>Err(WouldBlock)</code> 表示锁忙。锁忙时可退避重试。<code>try_insert</code> 竞争失败会归还键和值。Tokio 的超时预算覆盖锁等待，无法中断同步回调。</span><span lang="en"><code>try_get</code> returns <code>Ok(None)</code> for a miss and <code>Err(WouldBlock)</code> for contention. Back off on contention. A busy <code>try_insert</code> returns the key and value. Tokio timeouts cover lock waits and cannot interrupt synchronous callbacks.</span></dd>
             <dt><span>合并回源请求</span><span lang="en">Coalesce cache misses</span></dt>

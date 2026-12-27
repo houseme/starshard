@@ -1,10 +1,26 @@
 const params = new URLSearchParams(location.search);
-const english = params.get('lang') === 'en';
-if (english) {
-  document.documentElement.lang = 'en';
-  document.title = 'Starshard — Concurrent hash map for Rust';
-  document.querySelector('meta[name=description]').content = document.querySelector('.intro p [lang=en]').textContent;
+const english = params.get('lang') !== 'zh';
+if (!english) {
+  document.documentElement.lang = 'zh-CN';
+  document.title = 'Starshard — Rust 并发哈希表';
+  document.querySelector('meta[name=description]').content = 'Starshard 是支持同步和 Tokio 异步操作的 Rust 并发哈希表，提供按需分片、原子更新和一致性快照。';
 }
+
+async function showStableRelease() {
+  const response = await fetch('https://crates.io/api/v1/crates/starshard');
+  if (!response.ok) return;
+  const data = await response.json();
+  const version = data.crate?.max_stable_version;
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) return;
+
+  const link = document.querySelector('.version');
+  link.href = `https://github.com/houseme/starshard/blob/${version}/CHANGELOG.md`;
+  link.textContent = `v${version} ${english ? 'Release notes' : '版本说明'} ›`;
+}
+
+showStableRelease().catch(() => {
+  // Keep the localized crates.io link when the registry is unavailable.
+});
 
 const modes = document.querySelectorAll('.modes button');
 const panels = document.querySelectorAll('.examples .panel');
