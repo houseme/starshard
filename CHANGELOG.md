@@ -46,6 +46,9 @@ All notable changes to this project will be documented in this file.
 
 ### Performance
 
+- Read the Linux point layout and routing flags together and keep striped fallback outside the direct path.
+- Reuse unique Cow tables within timed shared migration runs, retaining per-key cancellation and deadline checks.
+
 - On Linux, reach up to 64 warm synchronous shards without acquiring a directory stripe. Validate the layout under the data lock and move retired tables out of reusable handles during resize. Additional slots keep the striped path.
 
 - Combine foreground promotion and overwrite for unshared synchronous migration targets with spare capacity. Preserve the stored key and avoid cloning it or inserting the old value first.
