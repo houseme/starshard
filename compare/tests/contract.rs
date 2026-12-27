@@ -25,6 +25,7 @@ fn concurrent_backends_replay_the_same_operations() {
     let rows = run(exe, args);
     assert_eq!(rows.len(), 6);
     for row in &rows {
+        assert_eq!(row["map_defaults"], cfg!(feature = "map-defaults"));
         assert_eq!(row["worker_cpus"], serde_json::json!([]));
         assert_eq!(row["trace_hash"], rows[0]["trace_hash"]);
         assert_eq!(row["operations"], 2000);

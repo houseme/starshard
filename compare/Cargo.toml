@@ -8,6 +8,7 @@ publish = false
 default-run = "starshard-compare"
 
 [features]
+map-defaults = ["starshard/default"]
 cache = ["starshard/lifecycle", "dep:moka", "dep:quick_cache"]
 storage = ["starshard/persistence", "dep:redb"]
 

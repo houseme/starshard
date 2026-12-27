@@ -1,12 +1,22 @@
 # Starshard comparative benchmarks
 
-This Cargo project has its own workspace, dependencies, lockfile and target directory. Starshard is built from the parent checkout with default features disabled. Run from the repository root.
+This Cargo project has its own workspace, dependencies, lockfile and target directory. It uses Starshard from the parent checkout. The original comparison disables the library's default features. Enable `map-defaults` to use the library defaults, including Rayon. The point benchmark records the selection as `map_defaults` in each JSON row. Keep the two builds in separate target directories and compare each backend in the same executable. Run from the repository root.
 
 ```sh
 cargo test --locked --manifest-path compare/Cargo.toml
 cargo build --locked --release --manifest-path compare/Cargo.toml --bins
 compare/target/release/starshard-compare all 4 100000 10000 80 uniform project 8 integer 42 64
 compare/target/release/snapshot all 10000 64 500 128 8 42
+```
+
+### Library defaults
+
+Use just `map-defaults` for this comparison. Enabling every benchmark feature also enables lifecycle and persistence. This switch is independent of CPU target flags.
+
+```sh
+cargo build --locked --release --manifest-path compare/Cargo.toml --features map-defaults --target-dir target/compare-defaults --bin starshard-compare
+target/compare-defaults/release/starshard-compare dashmap 8 300000 4096 95 hot project 8 integer 42 64
+target/compare-defaults/release/starshard-compare starshard 8 300000 4096 95 hot project 8 integer 42 64
 ```
 
 ## Point operations
@@ -35,7 +45,7 @@ compare/target/release/starshard-compare dashmap 8 60000 4096 95 hot project 8 i
 compare/target/release/starshard-compare starshard 8 60000 4096 95 hot project 8 integer 42 64 pin
 ```
 
-Each pass starts with zero requested capacity and the same FxBuildHasher. Prefill uses identical sequential keys and values. Internal table layouts, capacity rounding, hash routing and resizing remain specific to each library. The test pre-generates keys and a seeded operation trace once. Match `trace_hash`, operation count, writes and all input options across runs. Thread scheduling and the interleaving of writes remain nondeterministic. Burst read percentages are exact for multiples of 100 calls per worker.
+Each pass starts with zero requested capacity and the same FxBuildHasher. Prefill uses identical sequential keys and values. Internal table layouts, capacity rounding, hash routing and resizing remain specific to each library. The test pre-generates keys and a seeded operation trace once. Match `map_defaults`, `worker_cpus`, `trace_hash`, operation count, writes and all input options across runs. Thread scheduling and the interleaving of writes remain nondeterministic. Burst read percentages are exact for multiples of 100 calls per worker.
 
 A barrier aligns workers. Throughput measures the earliest worker start through the latest finish. A second pass on a fresh map records each operation with clock overhead. Percentiles use nearest rank. Both passes include key cloning for writes, per-operation locking or pinning, and validation. Each read checks its key's initial or overwritten marker. Each write must replace a key. The final map length and every key's expected marker are checked outside timing. Repeated writes of one key use the same marker so the final values are schedule-independent. This check cannot prove linearizability.
 

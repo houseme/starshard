@@ -284,6 +284,7 @@ fn run<K: Clone + Hash + Ord + Send + Sync + 'static, const N: usize>(
             "seed":config.seed, "trace_hash":format!("{:016x}", FxBuildHasher.hash_one(trace)),
             "distribution":config.distribution, "access":config.access, "hasher":"FxBuildHasher",
             "worker_cpus":config.worker_cpus,
+            "map_defaults":cfg!(feature = "map-defaults"),
             "elapsed_ns":elapsed, "ops_per_second":trace.len() as f64 * 1e9 / elapsed as f64,
             "latency_samples":samples.len(), "p50_ns":percentile(500), "p95_ns":percentile(950),
             "p99_ns":percentile(990), "p999_ns":percentile(999)
