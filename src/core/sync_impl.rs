@@ -830,6 +830,12 @@ where
                 return previous;
             }
         }
+        // Online migration invalidates every stripe before publishing the
+        // new count. A stale hint only takes us through normal routing.
+        #[cfg(target_os = "linux")]
+        if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
+            return self.insert_routed(key, value, hash);
+        }
         self.insert_striped(key, value, hash)
     }
 
@@ -877,6 +883,10 @@ where
             {
                 return self.tracked_read(key, helpers::lookup(&data, key, hash), read);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
+            return self.read_routed(key, hash, read);
         }
         self.read_striped(key, hash, read)
     }
@@ -939,14 +949,26 @@ where
                         return self.tracked_read(key, Some(value), read);
                     }
                 }
-                if let Some((_slot, previous)) = self.previous_shard(hash) {
-                    let guard = $guard!(
+                // Retiring a source slot requires exclusive routing. Borrow
+                // its handle for the lookup instead of updating an Arc count.
+                let count = self.previous_shard_count.load(Ordering::Relaxed);
+                if count != 0 {
+                    let index = helpers::slot(hash, count);
+                    let previous = $guard!(
                         self,
-                        LockTarget::PreviousShard(_slot),
-                        &previous,
-                        "previous_read"
+                        LockTarget::PreviousDirectory,
+                        &self.previous_shards,
+                        "previous_shards"
                     );
-                    return self.tracked_read(key, helpers::lookup(&guard, key, hash), read);
+                    if let Some(shard) = previous.as_ref().and_then(|slots| slots[index].as_ref()) {
+                        let guard = $guard!(
+                            self,
+                            LockTarget::PreviousShard(index),
+                            shard,
+                            "previous_read"
+                        );
+                        return self.tracked_read(key, helpers::lookup(&guard, key, hash), read);
+                    }
                 }
                 self.tracked_read(key, None, read)
             }};

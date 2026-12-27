@@ -239,6 +239,38 @@ mod tests {
     }
 
     #[test]
+    fn foreground_source_read_borrows_the_handle_until_the_projection_returns() {
+        let map = ShardedHashMap::new(1);
+        map.insert(0u64, 7);
+        map.start_rebalance_online(3).unwrap();
+        let source = Arc::downgrade(
+            map.previous_shards.read().unwrap().as_ref().unwrap()[0]
+                .as_ref()
+                .unwrap(),
+        );
+        let owners = source.strong_count();
+        let project = |value: &i32| {
+            assert_eq!(source.strong_count(), owners);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(map.routing_lock.try_write().is_err());
+                    assert_eq!(map.try_insert(0, 8), Err((0, 8)));
+                });
+            });
+            *value
+        };
+        assert_eq!(map.read_with(&0, project), Some(7));
+        #[cfg(feature = "advanced")]
+        {
+            map.enable_profiling(true);
+            assert_eq!(map.read_with(&0, project), Some(7));
+        }
+        map.advance_rebalance(1);
+        assert!(source.upgrade().is_none());
+        assert_eq!(map.get(&0), Some(7));
+    }
+
+    #[test]
     fn immediate_read_recovers_a_poisoned_shard() {
         let map = ShardedHashMap::new(1);
         map.insert(1, 2);
