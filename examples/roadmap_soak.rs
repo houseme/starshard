@@ -306,11 +306,59 @@ async fn main() {
             "interval_s":interval.as_secs(), "sleep_ms":sleep_ms, "entries":LIMIT, "batch_width":WIDTH
         })
     );
+    // Exercise unconfigured point stripes as well as the bounded maps
+    // above. A new worker cohort periodically crosses a layout change.
+    let points = ShardedHashMap::new(64);
+    points.batch_insert((0..4usize).map(|k| (k, 0usize)));
+    let initial_version = points.snapshot_view().version();
+    let mut point_rounds = 0usize;
     let start = Instant::now();
     let mut last = start;
     let mut rounds = 0usize;
     loop {
         rounds += 1;
+        if (rounds - 1).is_multiple_of(64) {
+            let base = point_rounds * 128;
+            let gate = Barrier::new(5);
+            thread::scope(|scope| {
+                for k in 0..4 {
+                    let (map, gate) = (&points, &gate);
+                    scope.spawn(move || {
+                        let initial = map.get(&k);
+                        gate.wait();
+                        assert_eq!(initial, Some(base));
+                        for step in 0..128 {
+                            assert!(
+                                map.read_with(&0, |v| (base..=base + 128).contains(v))
+                                    .unwrap()
+                            );
+                            assert_eq!(map.insert(k, base + step + 1), Some(base + step));
+                        }
+                    });
+                }
+                gate.wait();
+                points
+                    .rebalance_to_with_mode(
+                        if point_rounds.is_multiple_of(2) {
+                            17
+                        } else {
+                            64
+                        },
+                        RebalanceOptions {
+                            batch_size: 2,
+                            max_pause_ns: 50_000,
+                            ..Default::default()
+                        },
+                        starshard::RebalanceMode::Shared,
+                    )
+                    .unwrap();
+            });
+            point_rounds += 1;
+            let cut = points.snapshot_view();
+            assert_eq!(cut.len(), 4);
+            assert!(cut.values().all(|&v| v == point_rounds * 128));
+            assert_eq!(cut.version(), initial_version + point_rounds as u64 * 512);
+        }
         let target = if rounds.is_multiple_of(2) { 17 } else { 61 };
         sync_round(&sync_map, &mut sync_stats, rounds, target);
         async_round(&async_map, &mut async_stats, rounds, target).await;
@@ -327,6 +375,7 @@ async fn main() {
             println!(
                 "{}",
                 json!({
+                    "point_rounds":point_rounds,"point_writes":point_rounds*512,
                     "event":"progress", "elapsed_ms":start.elapsed().as_millis(), "rounds":rounds,
                     "scan_entries":end, "hot_key":rounds, "cache_evictions":cache.metrics_snapshot().evictions,
                     "callbacks_per_map":rounds * LIMIT, "worker_joins_per_map":rounds * 2,
@@ -346,6 +395,8 @@ async fn main() {
             .await;
         }
     }
+    points.clear();
+    assert!(points.is_empty());
     sync_map.clear();
     async_map.clear().await;
     cache.clear().await;
@@ -363,6 +414,7 @@ async fn main() {
     println!(
         "{}",
         json!({
+            "point_rounds":point_rounds,"point_writes":point_rounds*512,
             "event":"complete", "elapsed_ms":start.elapsed().as_millis(), "rounds":rounds,
             "scan_entries":rounds * WIDTH, "hot_key":rounds,
             "callbacks":rounds * 2 * LIMIT, "worker_joins":rounds * 4, "cancellations":rounds * 2,

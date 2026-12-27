@@ -118,6 +118,7 @@ jobs:
         run: |
           cargo run --locked --features full --example roadmap_soak -- 3 1 5
           cargo run --locked --features full --example ttl_probe -- 4096 64 128
+          cargo run --locked --features full --example residency_probe -- concurrent 256 4 4 on
   doc_tests:
     name: Doc Tests
     runs-on: ubuntu-latest

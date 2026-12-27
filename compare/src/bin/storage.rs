@@ -1,5 +1,7 @@
 //! cargo run --release --locked --manifest-path compare/Cargo.toml --features storage --bin storage -- starshard 32 64
 //! Arguments: starshard|redb, number of groups, fresh u64 keys per group.
+//! Optionally append full or incremental for Starshard. Checkpoint before
+//! the final group so reopening must also replay a nonempty log.
 //! Each timed sample ends after one synchronized group. redb commits an atomic
 //! transaction; an interrupted Starshard append may replay a complete prefix.
 //! Setup, input generation, verification, closing and reopening are untimed.
@@ -21,6 +23,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = args.next().expect("starshard or redb");
     let groups: usize = args.next().expect("groups").parse()?;
     let width: u64 = args.next().expect("keys per group").parse()?;
+    let checkpoint = args.next();
+    if let Some(mode) = checkpoint.as_deref() {
+        assert!(backend == "starshard" && groups >= 2 && matches!(mode, "full" | "incremental"));
+    }
+    let mut checkpoint_ns = None;
+    let mut reopen_ns = 0;
     assert!(args.next().is_none() && groups > 0 && width > 0);
     let total = width
         .checked_mul(groups as u64)
@@ -33,6 +41,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "starshard" => {
                 let mut map = DurableMap::create(&dir, 64)?;
                 for end in (1..=groups as u64).map(|i| i * width) {
+                    if end == total
+                        && let Some(mode) = checkpoint.as_deref()
+                    {
+                        let start = Instant::now();
+                        if mode == "full" {
+                            map.checkpoint()?;
+                        } else {
+                            let stats = map.checkpoint_incremental()?;
+                            assert_eq!(stats.sequence, total - width);
+                        }
+                        checkpoint_ns = Some(start.elapsed().as_nanos());
+                        assert_eq!(map.log_bytes()?, 0);
+                    }
                     let input: Vec<_> = (end - width + 1..=end)
                         .map(|k| Change::Insert(k, !k))
                         .collect();
@@ -44,7 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 drop(map);
+                let start = Instant::now();
                 let map = DurableMap::<u64, u64>::open_at_least(&dir, total)?;
+                reopen_ns = start.elapsed().as_nanos();
                 if map.sequence()? != total || map.snapshot()?.1.len() as u64 != total {
                     return Err("unexpected recovered sequence or length".into());
                 }
@@ -82,7 +105,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 drop(db);
+                let start = Instant::now();
                 let db = Database::open(&path)?;
+                reopen_ns = start.elapsed().as_nanos();
                 let table = db.begin_read()?.open_table(TABLE)?;
                 if table.len()? != total {
                     return Err("unexpected recovered length".into());
@@ -106,6 +131,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         json!({
             "backend":backend, "groups":groups, "keys_per_group":width,
+            "checkpoint":checkpoint,"checkpoint_ns":checkpoint_ns,"reopen_ns":reopen_ns,
+            "checkpoint_keys":checkpoint.as_ref().map(|_|total-width),
             "durability":if backend=="redb" {"immediate_transaction"} else {"ordered_group_sync_all"},
             "commit_total_ns":elapsed, "group_p50_ns":percentile(50), "group_p99_ns":percentile(99),
             "writes_per_second":total as f64*1e9/elapsed as f64, "reopened_keys_verified":total

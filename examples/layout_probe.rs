@@ -306,6 +306,10 @@ fn run(c: &Config) -> Value {
                 values[2] += row.total_wait_ns;
                 values[3] += row.total_hold_ns;
             }
+            #[cfg(feature = "serde")]
+            {
+                result["wait_breakdown"] = json!(map.lock_wait_breakdown());
+            }
             result["locks"] = json!({"rows":["routing_read","routing_write","directory_read","directory_write","shard_read","shard_write"],
                 "columns":["acquisitions","contended","wait_ns","hold_ns"],"samples":sums});
         }

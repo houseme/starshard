@@ -4,6 +4,8 @@ set -euo pipefail
 out_file="${1:-/tmp/starshard_api_surface.txt}"
 
 rg -n "^(pub (struct|enum|trait|type|const|mod|use)|\s*pub (async )?fn )" \
+  src/entry.rs \
+  src/async_entry.rs \
   src/lib.rs \
   src/advanced.rs \
   src/loading.rs \
@@ -17,6 +19,8 @@ rg -n "^(pub (struct|enum|trait|type|const|mod|use)|\s*pub (async )?fn )" \
   src/profiling.rs \
   src/ttl/capacity.rs \
   src/ttl.rs \
+  src/persistence/group.rs \
+  src/persistence/incremental.rs \
   src/persistence.rs \
   src/core/replication/durable.rs \
   src/eviction.rs \

@@ -64,3 +64,11 @@ name = "mixed_workload_snapshot_tradeoff_demo"
 [[example]]
 name = "roadmap_soak"
 required-features = ["full"]
+
+[[example]]
+name = "access_probe"
+required-features = ["lifecycle"]
+
+[[example]]
+name = "residency_probe"
+required-features = ["lifecycle"]

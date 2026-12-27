@@ -22,6 +22,19 @@ struct Config {
     key_kind: String,
     seed: u64,
     shards: usize,
+    worker_cpus: Vec<usize>,
+}
+
+#[cfg(target_os = "linux")]
+fn worker_cpus(workers: usize) -> Vec<usize> {
+    use rustix::thread::{CpuSet, sched_getaffinity};
+    let allowed = sched_getaffinity(None).expect("read allowed CPUs");
+    let cpus: Vec<_> = (0..CpuSet::MAX_CPU)
+        .filter(|&cpu| allowed.is_set(cpu))
+        .take(workers)
+        .collect();
+    assert_eq!(cpus.len(), workers, "need one allowed CPU per worker");
+    cpus
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -76,9 +89,26 @@ fn replay(
     latency: bool,
     mut op: impl FnMut(Op),
     start: &Barrier,
+    cpu: Option<usize>,
 ) -> (Instant, Instant, Vec<u64>) {
+    #[cfg(target_os = "linux")]
+    let pinned = cpu.map(|id| {
+        use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+        let mut set = CpuSet::new();
+        set.set(id);
+        sched_setaffinity(None, &set)
+            .and_then(|()| sched_getaffinity(None))
+            .map(|actual| actual == set)
+    });
+    #[cfg(not(target_os = "linux"))]
+    debug_assert!(cpu.is_none());
     let mut samples = Vec::with_capacity(if latency { trace.len() } else { 0 });
     start.wait();
+    // Report affinity errors only after releasing every peer from the barrier.
+    #[cfg(target_os = "linux")]
+    if let Some(result) = pinned {
+        assert_eq!(result, Ok(true), "worker CPU affinity failed");
+    }
     let from = Instant::now();
     for &item in trace {
         let before = latency.then(Instant::now);
@@ -128,7 +158,13 @@ fn measure<K: Clone + Sync, const N: usize>(
     let windows: Vec<_> = std::thread::scope(|scope| {
         let threads: Vec<_> = trace
             .chunks_exact(config.calls)
-            .map(|chunk| scope.spawn(|| replay(chunk, latency, execute, &start)))
+            .enumerate()
+            .map(|(i, chunk)| {
+                let cpu = config.worker_cpus.get(i).copied();
+                let start = &start;
+                let execute = &execute;
+                scope.spawn(move || replay(chunk, latency, execute, start, cpu))
+            })
             .collect();
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
@@ -179,6 +215,7 @@ fn run<K: Clone + Hash + Ord + Send + Sync + 'static, const N: usize>(
                         }
                     },
                     &Barrier::new(1),
+                    config.worker_cpus.first().copied(),
                 );
                 assert_eq!(map.len(), keys.len());
                 verify(keys, trace, |key| map.get(key).map(project));
@@ -246,6 +283,7 @@ fn run<K: Clone + Hash + Ord + Send + Sync + 'static, const N: usize>(
             "shards":matches!(backend, "starshard"|"dashmap").then_some(config.shards),
             "seed":config.seed, "trace_hash":format!("{:016x}", FxBuildHasher.hash_one(trace)),
             "distribution":config.distribution, "access":config.access, "hasher":"FxBuildHasher",
+            "worker_cpus":config.worker_cpus,
             "elapsed_ns":elapsed, "ops_per_second":trace.len() as f64 * 1e9 / elapsed as f64,
             "latency_samples":samples.len(), "p50_ns":percentile(500), "p95_ns":percentile(950),
             "p99_ns":percentile(990), "p999_ns":percentile(999)
@@ -270,8 +308,9 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let arg = |i: usize, default: &str| args.get(i).cloned().unwrap_or_else(|| default.to_owned());
     let backend = arg(0, "all");
+    let workers = arg(1, "4").parse().unwrap();
     let config = Config {
-        workers: arg(1, "4").parse().unwrap(),
+        workers,
         calls: arg(2, "100000").parse().unwrap(),
         keys: arg(3, "10000").parse().unwrap(),
         reads: arg(4, "80").parse().unwrap(),
@@ -281,9 +320,15 @@ fn main() {
         key_kind: arg(8, "integer"),
         seed: arg(9, "42").parse().unwrap(),
         shards: arg(10, "64").parse().unwrap(),
+        worker_cpus: match args.get(11).map(String::as_str) {
+            None => Vec::new(),
+            #[cfg(target_os = "linux")]
+            Some("pin") => worker_cpus(workers),
+            _ => panic!("only Linux accepts the optional pin argument"),
+        },
     };
     assert!(
-        args.len() <= 11
+        args.len() <= 12
             && (1..=64).contains(&config.workers)
             && config.calls > 0
             && config.keys > 0

@@ -26,6 +26,14 @@ The first command-line example gives the defaults in positional order.
 | Key type | `integer` (u64), `short` or `long` (16 or 256 ASCII bytes) |
 | Seed | u64, paired with the pinned rand version in Cargo.lock |
 | Shards | Power of two, 2 through 262144. Applies to Starshard and DashMap only |
+| Placement (optional) | On Linux, append `pin` to assign one allowed logical CPU to each worker in ascending order. Omit to inherit normal scheduling |
+
+For example, run these two commands inside the same Linux CPU set. The driver reads back each worker's affinity before timing both passes. It fails if there are too few allowed CPUs or the kernel rejects an assignment. The JSON field `worker_cpus` lists the CPU IDs in worker order and is empty for unpinned runs. A pinned virtual CPU may still share hardware with other workloads.
+
+```sh
+compare/target/release/starshard-compare dashmap 8 60000 4096 95 hot project 8 integer 42 64 pin
+compare/target/release/starshard-compare starshard 8 60000 4096 95 hot project 8 integer 42 64 pin
+```
 
 Each pass starts with zero requested capacity and the same FxBuildHasher. Prefill uses identical sequential keys and values. Internal table layouts, capacity rounding, hash routing and resizing remain specific to each library. The test pre-generates keys and a seeded operation trace once. Match `trace_hash`, operation count, writes and all input options across runs. Thread scheduling and the interleaving of writes remain nondeterministic. Burst read percentages are exact for multiples of 100 calls per worker.
 
@@ -50,6 +58,15 @@ Run the eventual-consistency control separately. The example uses `evmap::new()`
 compare/target/release/snapshot evmap 10000 64 500 128 0 42
 ```
 
+## Concurrent directory publication
+
+```sh
+cargo run --release --locked --manifest-path compare/Cargo.toml --bin directory -- rwlock 4 64 2000 100000
+cargo run --release --locked --manifest-path compare/Cargo.toml --bin directory -- arc-swap 4 64 2000 100000
+```
+
+Arguments select a backend, reader count, slots, publications and reads per worker. Each version has one moving cold slot and otherwise shares live atomic handles. Both backends give each reader an owned Arc. The first publication occurs while every worker retains the original directory. Readers check monotonic generations, slot placement and handle identity. The driver verifies final reclamation. Publisher drop P99 measures releasing the publisher's reference and may exclude the final destructor. This is a directory experiment, separate from snapshot capture and migration.
+
 ## Optional cache and storage comparisons
 
 Build these binaries separately so their Starshard features stay out of the point and snapshot experiments.
@@ -60,9 +77,20 @@ cargo run --release --locked --manifest-path compare/Cargo.toml --features stora
 cargo run --release --locked --manifest-path compare/Cargo.toml --features storage --bin storage -- redb 32 64
 ```
 
-The cache comparison enables `starshard/lifecycle`. Its arguments are backend (`starshard`, `reuse`, `moka`, `quick_cache` or `all`), operations, entry limit, seed and interval between explicit Moka maintenance calls. The `reuse` backend sets Starshard's LRU reuse window to twice the entry limit. Both Starshard variants use the same capacity and single-shard layout. Set the Moka interval to 1 for every request or 0 for a single final drain. The cold, single-threaded traces use integer keys and values. Moka can converge to capacity after writes, so compare total cost including explicit maintenance alongside hit rates.
+The cache comparison enables `starshard/lifecycle`. Its arguments are backend (`starshard`, `reuse`, `moka`, `quick_cache`, `loading`, `admission` or `all`), operations, entry limit, seed, interval between explicit Moka maintenance calls and optional weight model (`unit` by default or `weighted`). The `reuse` backend sets Starshard's LRU reuse window to twice the entry limit. Both Starshard variants use the same capacity and single-shard layout. Set the Moka interval to 1 for every request or 0 for a single final drain. The cold, single-threaded traces use integer keys and values. Moka can converge to capacity after writes, so compare total cost including explicit maintenance alongside hit rates.
+
+For mixed weights, use `cache all 50000 1024 42 256 weighted`. The weight limit is 1,024 units. Keys congruent to 7 modulo 8 cost eight units each and other keys cost one. Each backend receives the same key trace. The driver sums requested, hit and resident weight independently. `weight_hit_ratio` measures logical weight, excluding allocator and transfer costs. `overshoot_after_drain` uses weight units. Only the loading variants report explicit admission rejections. Starshard backends report `admitted`, `evicted`, `admission_per_miss` and `evictions_per_request`. Rates use misses and total requests respectively. An admitted value may later be evicted. These four fields are null for Moka and quick_cache because the replay does not observe equivalent events.
+
+The `loading` and `admission` variants use the same single-shard LoadingMap with a one-hour TTL, no idle deadline and one in-flight slot. The latter enables a four-row sketch with a requested width of four times capacity. Both use a trivial synchronous loader. Their miss timers start inside the initializer, so compare end-to-end hit ratios and total elapsed cost separately.
 
 The storage comparison enables `starshard/persistence`. Its arguments are backend, number of commit groups and writes per group. Each run writes unique sequential u64 keys and complementary values in a separate temporary directory. The timed region excludes setup, verification, close and reopen. Each group shares a synchronization boundary. Starshard can recover an unacknowledged complete prefix after interruption, while redb Immediate commits a transaction. Report each durability contract alongside its timing.
+
+Append `full` or `incremental` to the Starshard storage command to checkpoint before the last group. Use at least two groups. The first incremental checkpoint writes all populated shards. Both runs verify the sequence and every value after replaying the final group. `checkpoint_ns` and `reopen_ns` are separate from commit timing. Reopening measures the open call, excluding the subsequent verification loop.
+
+```sh
+cargo run --release --locked --manifest-path compare/Cargo.toml --features storage --bin storage -- starshard 256 4096 full
+cargo run --release --locked --manifest-path compare/Cargo.toml --features storage --bin storage -- starshard 256 4096 incremental
+```
 
 ## Interpreting a comparison
 
