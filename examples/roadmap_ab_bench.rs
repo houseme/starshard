@@ -3,9 +3,11 @@
 //! Build: `cargo build --release --example roadmap_ab_bench --features async`.
 //! Run: `roadmap_ab_bench snapshot-write sync 4096 1000 3 cow`.
 //! Arguments: workload, sync|async, entries, iterations, samples, cow|cached|clone.
+//! For batch-read, append batch size and shard count (defaults 1024 and 64).
+//! Each group of four probes has one miss. Keys are prepared outside timing.
 //! For migration only, append max_pause_ns (default 50000). Use 0 for
 //! repeatable 128-entry batches with no clock-based cutoffs.
-//! Workloads: read, snapshot-hit, snapshot-write, snapshot-scan, shared-write,
+//! Workloads: read, batch-read, snapshot-hit, snapshot-write, snapshot-scan, shared-write,
 //! migration, background (candidate only). Async uses a current-thread runtime constructed before measurement.
 //!
 //! To build the same driver against baseline 16deb5b, copy this example to that
@@ -26,63 +28,16 @@
 
 use serde_json::json;
 use starshard::{ShardedHashMap, SnapshotMode};
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
-static DEALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+#[path = "diagnostics/allocations.rs"]
+mod allocations;
+
 static KEY_CLONES: AtomicU64 = AtomicU64::new(0);
 static VALUE_CLONES: AtomicU64 = AtomicU64::new(0);
-
-struct CountingAllocator;
-
-fn record_allocation(pointer: *mut u8, bytes: usize) {
-    if !pointer.is_null() && COUNT_ALLOCATIONS.load(Ordering::Relaxed) {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-}
-
-// SAFETY: every operation delegates to System with exactly the caller's pointer,
-// layout and size. Counters perform no allocation and do not alter the result.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller provides a valid allocation layout.
-        let pointer = unsafe { System.alloc(layout) };
-        record_allocation(pointer, layout.size());
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller provides a valid allocation layout.
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        record_allocation(pointer, layout.size());
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        if COUNT_ALLOCATIONS.load(Ordering::Relaxed) {
-            DEALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: allocations are delegated to System, preserving its contract.
-        unsafe { System.dealloc(pointer, layout) };
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // SAFETY: the caller supplies the original layout and valid new size.
-        let result = unsafe { System.realloc(pointer, layout, size) };
-        record_allocation(result, size);
-        result
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[derive(Eq, PartialEq, Hash)]
 struct Key<const COUNT: bool>(usize);
@@ -392,7 +347,9 @@ mod adapter {
                 "runtime": if config.asynchronous { "async_current_thread" } else { "sync_foreground_and_background_thread" },
                 "entries": config.entries, "snapshot_mode": config.mode_name,
                 "throughput_operations": throughput.reads, "throughput_elapsed_ns": throughput.read_ns,
-                "throughput_per_second": (throughput.reads > 0 && throughput.read_ns > 0).then(|| throughput.reads as f64 * 1e9 / throughput.read_ns as f64),
+                "throughput_per_second": if throughput.reads > 0 && throughput.read_ns > 0 {
+                    Some(throughput.reads as f64 * 1e9 / throughput.read_ns as f64)
+                } else { None },
                 "operation_unit": "foreground_get_while_worker_migrates", "latency_unit": "foreground_get",
                 "latency_sampling": "first_N_reads_of_separate_migration_run_including_clock_overhead",
             "foreground_driver_overhead": "status_polling_and_cooperative_deadline_checks",
@@ -430,6 +387,8 @@ struct Config {
     mode: SnapshotMode,
     mode_name: String,
     max_pause_ns: u64,
+    batch_size: usize,
+    shards: usize,
 }
 
 impl Config {
@@ -440,6 +399,7 @@ impl Config {
             matches!(
                 workload,
                 "read"
+                    | "batch-read"
                     | "snapshot-hit"
                     | "snapshot-write"
                     | "snapshot-scan"
@@ -467,13 +427,26 @@ impl Config {
             "runtime must be sync or async"
         );
         assert!(
-            args.len() <= 7 || (args.len() == 8 && workload == "migration"),
-            "max_pause_ns applies only to migration"
+            args.len() <= 7
+                || (args.len() == 8 && workload == "migration")
+                || (args.len() <= 9 && workload == "batch-read"),
+            "extra arguments apply only to migration or batch-read"
         );
         let result = Self {
             workload: workload.into(),
+            batch_size: if workload == "batch-read" {
+                number(7, 1024)
+            } else {
+                0
+            },
+            shards: if workload == "batch-read" {
+                number(8, 64)
+            } else {
+                32
+            },
             max_pause_ns: args
                 .get(7)
+                .filter(|_| workload == "migration")
                 .map_or(50_000, |s| s.parse().expect("invalid max_pause_ns")),
             asynchronous: args.get(2).is_some_and(|arg| arg == "async"),
             entries: number(3, 4096),
@@ -483,7 +456,19 @@ impl Config {
             mode_name,
         };
         assert!(result.entries > 0 && result.iterations > 0 && result.samples > 0);
+        if workload == "batch-read" {
+            assert!(result.batch_size > 0 && (1..=starshard::MAX_SHARDS).contains(&result.shards));
+        }
         result
+    }
+
+    fn batch_keys<const COUNT: bool>(&self) -> Vec<Key<COUNT>> {
+        (0..self.batch_size)
+            .map(|i| {
+                let key = i % self.entries;
+                Key(if i % 4 == 3 { key + self.entries } else { key })
+            })
+            .collect()
     }
 
     fn shared(&self) -> bool {
@@ -492,7 +477,7 @@ impl Config {
 }
 
 fn populate<const COUNT: bool>(config: &Config) -> Map<COUNT> {
-    let map = Map::with_snapshot_mode(32, config.mode);
+    let map = Map::with_snapshot_mode(config.shards, config.mode);
     for index in 0..config.entries {
         map.insert(Key(index), Value::new(index));
     }
@@ -501,7 +486,7 @@ fn populate<const COUNT: bool>(config: &Config) -> Map<COUNT> {
 
 #[cfg(feature = "async")]
 async fn async_populate<const COUNT: bool>(config: &Config) -> AsyncMap<COUNT> {
-    let map = AsyncMap::with_snapshot_mode(32, config.mode);
+    let map = AsyncMap::with_snapshot_mode(config.shards, config.mode);
     for index in 0..config.entries {
         map.insert(Key(index), Value::new(index)).await;
     }
@@ -513,10 +498,14 @@ fn operation<const COUNT: bool>(
     config: &Config,
     index: usize,
     scan: Option<&adapter::Held<COUNT>>,
+    batch: &[Key<COUNT>],
 ) {
     match config.workload.as_str() {
         "read" => {
             black_box(map.get(&Key(index % config.entries)));
+        }
+        "batch-read" => {
+            black_box(map.batch_get(black_box(batch)));
         }
         "snapshot-hit" => {
             black_box(adapter::hold(map, false).len());
@@ -540,10 +529,14 @@ async fn async_operation<const COUNT: bool>(
     config: &Config,
     index: usize,
     scan: Option<&adapter::Held<COUNT>>,
+    batch: &[Key<COUNT>],
 ) {
     match config.workload.as_str() {
         "read" => {
             black_box(map.get(&Key(index % config.entries)).await);
+        }
+        "batch-read" => {
+            black_box(map.batch_get(black_box(batch)).await);
         }
         "snapshot-hit" => {
             black_box(adapter::async_hold(map, false).await.len());
@@ -565,28 +558,20 @@ async fn async_operation<const COUNT: bool>(
 }
 
 fn begin_counts() {
-    for counter in [
-        &ALLOCATIONS,
-        &ALLOCATED_BYTES,
-        &DEALLOCATIONS,
-        &KEY_CLONES,
-        &VALUE_CLONES,
-    ] {
-        counter.store(0, Ordering::Relaxed);
-    }
-    COUNT_ALLOCATIONS.store(true, Ordering::Relaxed);
+    KEY_CLONES.store(0, Ordering::Relaxed);
+    VALUE_CLONES.store(0, Ordering::Relaxed);
+    allocations::begin();
 }
 
 fn finish_counts() -> [u64; 5] {
-    COUNT_ALLOCATIONS.store(false, Ordering::Relaxed);
+    let [calls, bytes, deallocations] = allocations::finish();
     [
-        &ALLOCATIONS,
-        &ALLOCATED_BYTES,
-        &DEALLOCATIONS,
-        &KEY_CLONES,
-        &VALUE_CLONES,
+        calls,
+        bytes,
+        deallocations,
+        KEY_CLONES.load(Ordering::Relaxed),
+        VALUE_CLONES.load(Ordering::Relaxed),
     ]
-    .map(|counter| counter.load(Ordering::Relaxed))
 }
 
 struct Measurements {
@@ -603,21 +588,28 @@ fn sync_snapshot(config: &Config) -> Measurements {
     let mut latencies = Vec::with_capacity(config.iterations);
     for latency_pass in [false, true] {
         let map = populate::<false>(config);
+        let batch = config.batch_keys();
         let scan = (config.workload == "snapshot-scan").then(|| adapter::hold(&map, false));
         for index in 0..16 {
-            operation(&map, config, index, scan.as_ref());
+            operation(&map, config, index, scan.as_ref(), &batch);
         }
         let start = Instant::now();
         if latency_pass {
             for index in 0..config.iterations {
                 let started = Instant::now();
-                operation(&map, config, index, scan.as_ref());
+                operation(&map, config, index, scan.as_ref(), &batch);
                 latencies.push(started.elapsed().as_nanos());
             }
         } else {
             loop {
                 for offset in 0..config.iterations {
-                    operation(&map, config, completed_operations + offset, scan.as_ref());
+                    operation(
+                        &map,
+                        config,
+                        completed_operations + offset,
+                        scan.as_ref(),
+                        &batch,
+                    );
                 }
                 completed_operations += config.iterations;
                 if start.elapsed().as_millis() >= 100 {
@@ -629,13 +621,14 @@ fn sync_snapshot(config: &Config) -> Measurements {
         assert_eq!(map.len(), config.entries);
     }
     let map = populate::<true>(config);
+    let batch = config.batch_keys();
     let scan = (config.workload == "snapshot-scan").then(|| adapter::hold(&map, false));
     for index in 0..16 {
-        operation(&map, config, index, scan.as_ref());
+        operation(&map, config, index, scan.as_ref(), &batch);
     }
     begin_counts();
     for index in 0..16 {
-        operation(&map, config, index, scan.as_ref());
+        operation(&map, config, index, scan.as_ref(), &batch);
     }
     let counts = finish_counts();
     Measurements {
@@ -654,26 +647,33 @@ async fn async_snapshot(config: &Config) -> Measurements {
     let mut latencies = Vec::with_capacity(config.iterations);
     for latency_pass in [false, true] {
         let map = async_populate::<false>(config).await;
+        let batch = config.batch_keys();
         let scan = if config.workload == "snapshot-scan" {
             Some(adapter::async_hold(&map, false).await)
         } else {
             None
         };
         for index in 0..16 {
-            async_operation(&map, config, index, scan.as_ref()).await;
+            async_operation(&map, config, index, scan.as_ref(), &batch).await;
         }
         let start = Instant::now();
         if latency_pass {
             for index in 0..config.iterations {
                 let started = Instant::now();
-                async_operation(&map, config, index, scan.as_ref()).await;
+                async_operation(&map, config, index, scan.as_ref(), &batch).await;
                 latencies.push(started.elapsed().as_nanos());
             }
         } else {
             loop {
                 for offset in 0..config.iterations {
-                    async_operation(&map, config, completed_operations + offset, scan.as_ref())
-                        .await;
+                    async_operation(
+                        &map,
+                        config,
+                        completed_operations + offset,
+                        scan.as_ref(),
+                        &batch,
+                    )
+                    .await;
                 }
                 completed_operations += config.iterations;
                 if start.elapsed().as_millis() >= 100 {
@@ -685,17 +685,18 @@ async fn async_snapshot(config: &Config) -> Measurements {
         assert_eq!(map.len().await, config.entries);
     }
     let map = async_populate::<true>(config).await;
+    let batch = config.batch_keys();
     let scan = if config.workload == "snapshot-scan" {
         Some(adapter::async_hold(&map, false).await)
     } else {
         None
     };
     for index in 0..16 {
-        async_operation(&map, config, index, scan.as_ref()).await;
+        async_operation(&map, config, index, scan.as_ref(), &batch).await;
     }
     begin_counts();
     for index in 0..16 {
-        async_operation(&map, config, index, scan.as_ref()).await;
+        async_operation(&map, config, index, scan.as_ref(), &batch).await;
     }
     let counts = finish_counts();
     Measurements {
@@ -799,22 +800,33 @@ fn report(config: &Config, sample: usize, mut data: Measurements) {
             )
             .copied()
     };
+    let unit = match config.workload.as_str() {
+        "migration" => "advance_api_call",
+        "batch-read" => {
+            let hits = config.batch_size - config.batch_size / 4;
+            assert_eq!(data.counts[3], 0);
+            assert_eq!(data.counts[4], (hits * data.counter_operations) as u64);
+            "batch_get"
+        }
+        _ => "named_workload_cycle",
+    };
     println!(
         "{}",
         json!({
             "sample": sample, "workload": config.workload,
             "runtime": if config.asynchronous { "async_current_thread" } else { "sync_single_thread" },
-            "snapshot_mode": config.mode_name, "snapshot_api": if config.shared() { "shared_arc_vec" } else { adapter::SNAPSHOT_API },
-            "entries": config.entries, "initial_shards": 32, "value_bytes": 256,
+            "snapshot_mode": config.mode_name, "snapshot_api": (config.batch_size == 0).then_some(if config.shared() { "shared_arc_vec" } else { adapter::SNAPSHOT_API }),
+            "entries": config.entries, "initial_shards": config.shards, "value_bytes": 256,
+            "batch_size": config.batch_size,
             "throughput_operations": data.completed_operations, "throughput_elapsed_ns": data.elapsed_ns,
             "throughput_per_second": data.completed_operations as f64 * 1e9 / data.elapsed_ns as f64,
-            "operation_unit": if config.workload == "migration" { "migrated_entry" } else { "named_workload_cycle" },
-            "latency_unit": if config.workload == "migration" { "advance_api_call" } else { "named_workload_cycle" },
+            "operation_unit": if config.workload == "migration" { "migrated_entry" } else { unit },
+            "latency_unit": unit,
             "latency_samples": data.latencies.len(), "p50_ns": quantile(50), "p95_ns": quantile(95), "p99_ns": quantile(99),
             "migration_elapsed_ns": (config.workload == "migration").then_some(data.elapsed_ns),
-            "migration_budget": adapter::migration_budget(config.max_pause_ns),
+            "migration_budget": (config.workload == "migration").then(|| adapter::migration_budget(config.max_pause_ns)),
             "counter_operations": data.counter_operations,
-            "counter_operation_unit": if config.workload == "migration" { "advance_api_call" } else { "named_workload_cycle" },
+            "counter_operation_unit": unit,
             "counter_scope": if config.workload == "migration" { "full_migration_of_entries_steps_may_differ_from_timing_pass" } else { "16_separate_workload_cycles_after_warmup" },
             "allocation_calls": data.counts[0],
             "allocated_requested_bytes": data.counts[1], "deallocation_calls": data.counts[2],

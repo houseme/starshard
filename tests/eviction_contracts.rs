@@ -44,6 +44,38 @@ fn map(policy: CapacityPolicy, limit: Option<usize>) -> Map {
     .unwrap()
 }
 
+#[test]
+fn migrating_overwrite_accounts_for_weight_once_and_survives_weigher_panic() {
+    let map = Map::try_with_manual_eviction(
+        4,
+        Identity::default(),
+        SnapshotMode::Cached,
+        options(CapacityPolicy::Lru, None).with_memory_budget(100, |_, value| {
+            assert_ne!(*value, 99, "injected weigher failure");
+            *value as usize
+        }),
+    )
+    .unwrap();
+    map.insert(1, 10);
+    map.start_rebalance_online(1).unwrap();
+    map.try_reserve(16).unwrap();
+    let before = map.shared_snapshot();
+    let version = map.snapshot_view().version();
+    assert!(catch_unwind(AssertUnwindSafe(|| map.insert(1, 99))).is_err());
+    assert_eq!(map.get(&1), Some(10));
+    assert_eq!(map.snapshot_view().version(), version);
+    assert_eq!(map.insert(1, 11), Some(10));
+    assert_eq!(map.insert(1, 12), Some(11));
+    assert_eq!(map.insert(2, 5), None);
+    map.advance_rebalance(4);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.snapshot_view().version(), version + 3);
+    assert_eq!(before.as_slice(), &[(1, 10)]);
+    assert_eq!(map.metrics_snapshot().total_inserts, 4);
+    let stats = map.eviction_runtime_stats();
+    assert_eq!((stats.tracked_entries, stats.estimated_weight), (2, 17));
+}
+
 #[cfg(feature = "advanced")]
 fn assert_combined_metrics(metrics: starshard::MetricsStats) {
     assert_eq!(metrics.total_inserts, 7);
@@ -251,9 +283,9 @@ fn metadata_hash_failure_after_removal_does_not_reuse_old_fifo_incarnation() {
     map.insert(Key::new(0, &faults), 10);
     map.insert(Key::new(1, &faults), 11);
     faults.hashes.store(0, Ordering::Relaxed);
-    // Route hash, data removal hash, then metadata removal hash. The last
-    // failure leaves the old metadata entry while the actual key is absent.
-    faults.panic_hash_at.store(3, Ordering::Relaxed);
+    // The hit reuses the routing hash. The second hash updates metadata
+    // after removal, leaving a ghost entry if that hash unwinds.
+    faults.panic_hash_at.store(2, Ordering::Relaxed);
     assert!(catch_unwind(AssertUnwindSafe(|| map.remove(&Key::new(0, &faults)))).is_err());
     faults.panic_hash_at.store(0, Ordering::Relaxed);
     assert_eq!(entries(&map), [(1, 11)]);
@@ -528,7 +560,7 @@ mod asynchronous {
         map.insert(Key::new(0, &faults), 10).await;
         map.insert(Key::new(1, &faults), 11).await;
         faults.hashes.store(0, Ordering::Relaxed);
-        faults.panic_hash_at.store(3, Ordering::Relaxed);
+        faults.panic_hash_at.store(2, Ordering::Relaxed);
         let worker_map = map.clone();
         let key = Key::new(0, &faults);
         assert!(
@@ -588,4 +620,58 @@ mod asynchronous {
         current.sort_unstable();
         assert_eq!(current, [(1, 11), (2, 12)]);
     }
+}
+
+#[test]
+fn grouped_reads_preserve_lru_order_within_a_shard() {
+    for shards in [4, 4096] {
+        let map = Map::<u64>::try_with_manual_eviction(
+            shards,
+            Identity::default(),
+            SnapshotMode::Cow,
+            options(CapacityPolicy::Lru, Some(3)),
+        )
+        .unwrap();
+        map.batch_insert([(0, 1), (4096, 2), (8192, 3)]);
+        let view = map.snapshot_view();
+        let keys = [0, 4096, 0, 5, 8192, 5];
+        assert_eq!(
+            map.batch_get(&keys),
+            [Some(1), Some(2), Some(1), None, Some(3), None]
+        );
+        let metrics = map.metrics_snapshot();
+        assert_eq!((metrics.hits, metrics.misses), (4, 2));
+        assert_eq!(map.initialized_shards(), 1);
+        assert_eq!(map.snapshot_view().version(), view.version());
+        assert_eq!(map.evict(2), 1);
+        assert_eq!(map.get(&4096), None);
+        assert_eq!(view.len(), 3);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn weighted_trim_keeps_looking_after_the_entry_limit_is_met() {
+    let opts = || options(CapacityPolicy::Fifo, Some(3)).with_memory_budget(8, |_, &v| v as usize);
+    let sync =
+        Map::try_with_manual_eviction(4, Identity::default(), SnapshotMode::Cow, opts()).unwrap();
+    let map = starshard::AsyncShardedHashMap::try_with_manual_eviction(
+        4,
+        Identity::default(),
+        SnapshotMode::Cow,
+        opts(),
+    )
+    .unwrap();
+    for (key, weight) in [(0, 1), (1, 2), (2, 3), (3, 5)] {
+        sync.insert(key, weight);
+        map.insert(key, weight).await;
+    }
+    // The insertion exceeds the entry limit by one, but requires two victims
+    // to restore the weight budget.
+    for metrics in [sync.metrics_snapshot(), map.metrics_snapshot()] {
+        assert_eq!(metrics.evictions, 2);
+    }
+    let keys = [0, 1, 2, 3];
+    assert_eq!(sync.batch_get(&keys), [None, None, Some(3), Some(5)]);
+    assert_eq!(map.batch_get(&keys).await, sync.batch_get(&keys));
 }

@@ -411,6 +411,8 @@ fn bench_batch_reads(c: &mut Criterion) {
         .unwrap();
     // A single shard, dense fan-out, repeated keys and sparse directories.
     for (shards, count, distinct) in [
+        (64, 1, 1),
+        (64, 64, 64),
         (1, 1024, 1024),
         (64, 1024, 1024),
         (64, 1024, 8),
@@ -635,6 +637,55 @@ fn bench_async_batch_mutations(c: &mut Criterion) {
 #[cfg(not(feature = "async"))]
 fn bench_async_batch_mutations(_: &mut Criterion) {}
 
+#[cfg(feature = "lifecycle")]
+fn bench_global_trim(c: &mut Criterion) {
+    use starshard::EvictionConfig;
+    let mut group = c.benchmark_group("global_trim");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+    #[cfg(feature = "async")]
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let size = 8192;
+    let config = || EvictionConfig {
+        max_entries: Some(size),
+        background_enabled: false,
+        ..Default::default()
+    };
+    for victims in [1, 64, size / 2] {
+        group.throughput(Throughput::Elements(victims as u64));
+        group.bench_function(BenchmarkId::new("sync", victims), |b| {
+            b.iter_batched_ref(
+                || {
+                    let map = ShardedHashMap::with_eviction(64, config());
+                    map.batch_insert((0..size).map(|k| (k, k)));
+                    map
+                },
+                |map| assert_eq!(map.evict(size - victims), victims),
+                BatchSize::PerIteration,
+            );
+        });
+        #[cfg(feature = "async")]
+        group.bench_function(BenchmarkId::new("async", victims), |b| {
+            b.iter_batched_ref(
+                || {
+                    let map = starshard::AsyncShardedHashMap::with_eviction(64, config());
+                    runtime.block_on(map.batch_insert((0..size).map(|k| (k, k))));
+                    map
+                },
+                |map| assert_eq!(runtime.block_on(map.evict(size - victims)), victims),
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(feature = "lifecycle"))]
+fn bench_global_trim(_: &mut Criterion) {}
+
 criterion_group!(
     benches,
     bench_insert,
@@ -646,6 +697,7 @@ criterion_group!(
     bench_shared_snapshots,
     bench_snapshot_rebuild,
     bench_batch_reads,
+    bench_global_trim,
     bench_migration_access,
     bench_batch_mutations,
     bench_async_snapshot_rebuild,

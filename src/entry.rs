@@ -3,6 +3,18 @@
 use crate::ShardedHashMap;
 use std::hash::{BuildHasher, Hash};
 
+/// Decision made under the write lock by a map's nonblocking `try_entry`.
+/// The caller returns the decision together with its own result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryAction<V> {
+    /// Leave both the value and its version unchanged.
+    Keep,
+    /// Insert into a vacant slot or replace the existing value.
+    Set(V),
+    /// Delete an occupied entry. A missing key stays absent.
+    Remove,
+}
+
 /// Entry handle for a key in a [`ShardedHashMap`].
 ///
 /// The variant reflects the state observed when [`ShardedHashMap::entry`] was
@@ -143,10 +155,10 @@ where
         self.map.remove(&self.key)
     }
 
-    /// Removes this entry and returns the key/value pair if it still exists.
+    /// Removes and returns the currently stored pair, including the stored key.
+    /// An equivalent lookup key may carry different data.
     pub fn remove_entry(self) -> Option<(K, V)> {
-        let value = self.map.remove(&self.key)?;
-        Some((self.key, value))
+        self.map.remove_pair(&self.key)
     }
 }
 

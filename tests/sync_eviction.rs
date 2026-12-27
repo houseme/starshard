@@ -44,6 +44,43 @@ fn map(policy: CapacityPolicy, max_entries: Option<usize>) -> Map {
 }
 
 #[test]
+fn lru_reuse_window_survives_short_scans_then_releases_cold_keys() {
+    for (policy, window, protected) in [
+        (CapacityPolicy::Lru, 0, false),
+        (CapacityPolicy::Lru, 4, true),
+        (CapacityPolicy::Fifo, 4, false),
+        (CapacityPolicy::Lfu, 4, true),
+    ] {
+        let opts = EvictionOptions::new(EvictionConfig {
+            max_entries: Some(3),
+            background_enabled: false,
+            ..Default::default()
+        })
+        .with_policy(policy)
+        .with_lru_reuse_window(window);
+        let map =
+            Map::try_with_manual_eviction(1, Identity::default(), SnapshotMode::Cow, opts.clone())
+                .unwrap();
+        map.insert(0, 0);
+        assert_eq!(map.get(&0), Some(0));
+        for key in 1..=3 {
+            map.insert(key, key);
+        }
+        let old = map.snapshot_view();
+        assert_eq!(old.contains(&0), protected);
+        map.start_rebalance_online(7).unwrap();
+        for key in 4..=10 {
+            map.insert(key, key);
+            assert_eq!(map.len(), 3);
+        }
+        map.advance_rebalance(1);
+        assert_eq!(map.contains(&0), policy == CapacityPolicy::Lfu);
+        assert_eq!(old.contains(&0), protected);
+        assert_eq!(map.metrics_snapshot().evictions, 8);
+    }
+}
+
+#[test]
 fn lru_and_lfu_follow_reads_and_share_configuration_across_handles() {
     for policy in [CapacityPolicy::Lru, CapacityPolicy::Lfu] {
         let map = map(policy, Some(2));
@@ -484,11 +521,11 @@ fn metadata_remove_and_retain_panics_retire_values_after_unlocking() {
             if equality {
                 fault.fail_eq.store(true, Ordering::Relaxed);
             } else {
-                // remove hashes routing, data, then metadata; retain's extraction
+                // remove reuses its routing hash before metadata. Retain's extraction
                 // invokes no user Hash before its metadata hook.
                 fault
                     .fail_hash
-                    .store(if retain { 1 } else { 3 }, Ordering::Relaxed);
+                    .store(if retain { 1 } else { 2 }, Ordering::Relaxed);
             }
             probe.armed.store(true, Ordering::Relaxed);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -543,7 +580,9 @@ fn metadata_read_failure_does_not_create_a_returned_value_under_lock() {
         if equality {
             fault.fail_eq.store(true, Ordering::Relaxed);
         } else {
-            fault.fail_hash.store(3, Ordering::Relaxed);
+            // A data hit reuses the routing hash. The second call is the
+            // policy hook, before any returned value is cloned.
+            fault.fail_hash.store(2, Ordering::Relaxed);
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| map.get(&key())));
         assert!(result.is_err());

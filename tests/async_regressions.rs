@@ -35,6 +35,49 @@ fn poll_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> std::task
     future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
 
+#[tokio::test]
+async fn uncontended_point_operations_yield_before_pinning_the_directory() {
+    use std::hash::Hash;
+    #[derive(Clone)]
+    struct Key(Arc<AtomicUsize>);
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, h: &mut H) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            h.write_u64(1);
+        }
+    }
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    impl Eq for Key {}
+
+    let key = Key(Arc::default());
+    let map = AsyncShardedHashMap::new(1);
+    map.insert(key.clone(), 1).await;
+    let mut yields = 0;
+    for n in 0..4096 {
+        key.0.store(0, Ordering::Relaxed);
+        let mut op = std::pin::pin!(async {
+            match n % 5 {
+                0 => assert_eq!(map.get(&key).await, Some(1)),
+                1 => assert_eq!(map.update_with(&key, |v| *v += 1).await, Some(())),
+                2 => assert_eq!(map.insert(key.clone(), 3).await, Some(2)),
+                3 => assert_eq!(map.remove(&key).await, Some(3)),
+                _ => assert_eq!(map.insert(key.clone(), 1).await, None),
+            }
+        });
+        if poll_once(op.as_mut()).is_pending() {
+            // Routing hashes the key only after acquiring the routing guard.
+            assert_eq!(key.0.load(Ordering::Relaxed), 0, "yield inside the route");
+            yields += 1;
+            op.await;
+        }
+    }
+    assert!(yields > 0, "the caller must still yield cooperatively");
+}
+
 /// Hold a shard through a public conditional update without blocking the test's
 /// executor. The release guard also unblocks the worker if an assertion panics.
 struct HeldShard {
@@ -522,7 +565,7 @@ async fn utilization_does_not_wait_for_a_shard_writer() {
     map.remove(&0).await;
     let held = HeldShard::acquire(map.clone(), 1).await;
     tokio::task::yield_now().await;
-    let mut utilization = Box::pin(map.shard_utilization());
+    let mut utilization = std::pin::pin!(map.shard_utilization());
     assert_eq!(
         poll_once(utilization.as_mut()),
         std::task::Poll::Ready(50.0)
@@ -534,4 +577,29 @@ async fn utilization_does_not_wait_for_a_shard_writer() {
     assert_eq!(map.shard_utilization().await, stats.utilization_percent());
     map.start_rebalance_online(7).await.unwrap();
     assert_eq!(map.shard_utilization().await, 0.0);
+}
+
+#[tokio::test]
+async fn cancelling_a_blocked_batch_read_releases_routing_and_earlier_shards() {
+    let map = map(2);
+    map.batch_insert([(0, 10), (1, 20)]).await;
+    let held = HeldShard::acquire(map.clone(), 1).await;
+    let mut read = Box::pin(map.batch_get(&[0, 1, 0, 2]));
+    tokio::task::yield_now().await;
+    assert!(poll_once(read.as_mut()).is_pending());
+    // Dense groups visit shard zero first and release it before waiting on one.
+    let mut write = std::pin::pin!(map.insert(0, 11));
+    assert_eq!(poll_once(write.as_mut()), std::task::Poll::Ready(Some(10)));
+    drop(read);
+    drop(held);
+    tokio::task::yield_now().await;
+    let mut resize = std::pin::pin!(map.start_rebalance_online(7));
+    assert!(matches!(
+        poll_once(resize.as_mut()),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert_eq!(
+        map.batch_get(&[1, 0, 2, 1]).await,
+        [Some(20), Some(11), None, Some(20)]
+    );
 }

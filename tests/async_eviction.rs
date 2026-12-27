@@ -25,6 +25,38 @@ impl Hasher for IdentityHasher {
 }
 type Identity = BuildHasherDefault<IdentityHasher>;
 type Map = AsyncShardedHashMap<u64, u64, Identity>;
+
+#[tokio::test]
+async fn reuse_window_respects_batch_and_weight_limits_and_reinsertion() {
+    for per_shard in [false, true] {
+        let limits = EvictionConfig {
+            max_entries: None,
+            max_items_per_shard: per_shard.then_some(3),
+            background_enabled: false,
+            ..Default::default()
+        };
+        let mut options = EvictionOptions::new(limits).with_lru_reuse_window(12);
+        if !per_shard {
+            options = options.with_memory_budget(3, |_: &u64, value: &u64| *value as usize);
+        }
+        let map = Map::try_with_manual_eviction(1, Identity::default(), SnapshotMode::Cow, options)
+            .unwrap();
+        map.insert(0, 1).await;
+        assert_eq!(map.try_get(&0), Ok(Some(1)));
+        map.batch_insert((1..=6).map(|k| (k, 1))).await;
+        let cut = map.snapshot_view().await;
+        assert_eq!(cut.len(), 3);
+        assert!(cut.contains(&0));
+        assert_eq!(map.remove(&0).await, Some(1));
+        map.insert(0, 1).await;
+        map.batch_insert((7..=10).map(|k| (k, 1))).await;
+        assert_eq!(map.get(&0).await, None);
+        let stats = map.eviction_runtime_stats();
+        assert_eq!(stats.tracked_entries, 3);
+        assert_eq!(stats.estimated_weight, if per_shard { 0 } else { 3 });
+        assert_eq!(cut.get(&0), Some(&1));
+    }
+}
 fn config(limit: usize) -> EvictionConfig {
     EvictionConfig {
         policy: EvictionPolicy::Lru,
@@ -483,4 +515,44 @@ async fn single_global_victim_does_not_hash_unselected_resident_keys() {
         .collect();
     keys.sort_unstable();
     assert_eq!(keys, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn global_trim_skips_hashing_survivors_across_generations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let map = AsyncShardedHashMap::try_with_manual_eviction(
+        4096,
+        Identity::default(),
+        SnapshotMode::Cow,
+        EvictionOptions::new(config(8)),
+    )
+    .unwrap();
+    let calls: Vec<_> = (0..8).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    for (id, counter) in calls.iter().enumerate() {
+        if id == 4 {
+            map.start_rebalance_online(8191).await.unwrap();
+        }
+        map.insert(
+            HashCountedKey {
+                id: id as u64,
+                calls: counter.clone(),
+            },
+            id,
+        )
+        .await;
+    }
+    let view = map.snapshot_view().await;
+    for counter in &calls {
+        counter.store(0, Ordering::Relaxed);
+    }
+    assert_eq!(map.evict(3).await, 5);
+    assert_eq!(view.len(), 8);
+    assert_eq!(map.len().await, 3);
+    assert_eq!(map.metrics_snapshot().evictions, 5);
+    for counter in &calls[5..] {
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+    let mut remaining = map.values().await;
+    remaining.sort_unstable();
+    assert_eq!(remaining, [5, 6, 7]);
 }

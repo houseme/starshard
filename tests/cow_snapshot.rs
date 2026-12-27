@@ -438,3 +438,42 @@ async fn async_removing_from_previous_does_not_copy_an_unrelated_active_shard() 
     assert_eq!(entries(&map.snapshot_view().await), vec![(8, 30)]);
     assert_ne!(old.version(), map.snapshot_view().await.version());
 }
+
+#[test]
+fn stale_cache_reclamation_does_not_invalidate_retained_snapshots() {
+    for mode in [SnapshotMode::Cached, SnapshotMode::Cow] {
+        let map = ShardedHashMap::with_snapshot_mode(7, mode);
+        map.insert(1, 10);
+        let retained = map.shared_snapshot();
+        let weak = Arc::downgrade(&retained);
+        assert!(!map.release_stale_snapshot());
+        assert!(Arc::ptr_eq(&retained, &map.shared_snapshot()));
+        map.clear();
+        assert!(map.clone().release_stale_snapshot());
+        assert!(!map.release_stale_snapshot());
+        assert_eq!(&*retained, &[(1, 10)]);
+        drop(retained);
+        assert!(weak.upgrade().is_none());
+        assert!(map.shared_snapshot().is_empty());
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_cache_reclamation_releases_values_after_the_last_owner() {
+    for mode in [SnapshotMode::Cached, SnapshotMode::Cow] {
+        let map = starshard::AsyncShardedHashMap::with_snapshot_mode(7, mode);
+        map.insert(1, 10).await;
+        let cached = map.shared_snapshot().await;
+        let weak = Arc::downgrade(&cached);
+        assert!(!map.release_stale_snapshot());
+        drop(cached);
+        map.start_rebalance_online(5).await.unwrap();
+        assert!(!map.release_stale_snapshot());
+        map.remove(&1).await;
+        assert!(weak.upgrade().is_some());
+        assert!(map.release_stale_snapshot());
+        assert!(weak.upgrade().is_none());
+        assert!(map.snapshot_view().await.is_empty());
+    }
+}

@@ -4,8 +4,7 @@ use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use super::types::ShardData;
-use hashbrown::HashMap;
+use super::types::{ShardData, ShardTable, table_hash};
 
 /// Prepare the destination before detaching a previous-generation entry.
 /// Both maps must be write-locked in active-before-previous order by the caller.
@@ -66,17 +65,19 @@ pub(crate) fn promote_entry<K, V, S, Q>(
 /// The borrow keeps metadata publication ahead of unlocking the shard. Inspecting
 /// the final length also covers a key or value destructor panicking after removal.
 pub(crate) struct ShardMutation<'a, K, V, S> {
-    map: &'a mut HashMap<K, V, S>,
+    map: &'a mut ShardTable<K, V, S>,
     total_len: &'a AtomicUsize,
     write_epoch: &'a AtomicU64,
     initial_len: usize,
-    changed: bool,
+    // Inserts coalesce per shard. In-place callbacks each advance the
+    // version, but the guard can publish their sum with one atomic write.
+    version_delta: u64,
 }
 
 impl<'a, K, V, S> ShardMutation<'a, K, V, S> {
     #[inline]
     pub(crate) fn new(
-        map: &'a mut HashMap<K, V, S>,
+        map: &'a mut ShardTable<K, V, S>,
         total_len: &'a AtomicUsize,
         write_epoch: &'a AtomicU64,
     ) -> Self {
@@ -86,7 +87,7 @@ impl<'a, K, V, S> ShardMutation<'a, K, V, S> {
             total_len,
             write_epoch,
             initial_len,
-            changed: false,
+            version_delta: 0,
         }
     }
 }
@@ -101,8 +102,75 @@ where
         // Mark before calling user Hash/Eq/Drop: a replacement may already have
         // committed when a destructor panics. A failed Hash may conservatively
         // invalidate a snapshot even though it changed no data.
-        self.changed = true;
+        self.version_delta = 1;
         self.map.insert(key, value)
+    }
+
+    // Wide keys and thin owning handles may be expensive to hash twice.
+    // For small plain keys use the ordinary single probe. A hit is checked
+    // by equality and keeps the stored key. On a miss the shard builder must
+    // decide whether to insert or replace, even for an equivalent key.
+    #[inline]
+    pub(crate) fn insert_routed(&mut self, key: K, value: V, hash: u64) -> Option<V> {
+        if (size_of::<K>() > size_of::<usize>() || std::mem::needs_drop::<K>())
+            && !self.map.is_empty()
+            && let hashbrown::hash_map::RawEntryMut::Occupied(mut entry) = self
+                .map
+                .raw_entry_mut()
+                .from_key_hashed_nocheck(table_hash(hash), &key)
+        {
+            self.version_delta = 1;
+            return Some(entry.insert(value));
+        }
+        self.insert(key, value)
+    }
+
+    // Keep the projected result in the caller's slot before invoking the
+    // weigher: on a policy panic its destructor runs after unlocking.
+    pub(crate) fn update<Q, R>(
+        &mut self,
+        key: &Q,
+        hash: u64,
+        update: impl FnOnce(&mut V) -> R,
+        result: &mut Option<R>,
+        #[cfg(feature = "lifecycle")] lifecycle: &crate::eviction::LifecycleState<K, V>,
+    ) where
+        K: Borrow<Q> + Clone,
+        Q: Eq + Hash + ?Sized,
+    {
+        // Like point reads, use the routing hash on hits. A shard with a
+        // differently seeded builder still needs its own lookup on a miss.
+        use hashbrown::hash_map::RawEntryMut;
+        let (_stored, value) = match self
+            .map
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(table_hash(hash), key)
+        {
+            RawEntryMut::Occupied(entry) => {
+                let (k, v) = entry.into_key_value();
+                (&*k, v)
+            }
+            RawEntryMut::Vacant(_) => match self.map.get_key_value_mut(key) {
+                Some(pair) => pair,
+                None => return,
+            },
+        };
+        #[cfg(feature = "lifecycle")]
+        let ticket = lifecycle.enabled().then(|| {
+            lifecycle.record_read(key, true);
+            lifecycle.mutation()
+        });
+        // An unwind can leave the value partially updated. Publish the epoch
+        // even then, and let the outer operation flag policy state for repair.
+        self.version_delta += 1;
+        *result = Some(update(value));
+        #[cfg(feature = "lifecycle")]
+        if let Some(ticket) = ticket {
+            lifecycle.record_insert(lifecycle.prepare_insert(_stored, value), true);
+            ticket.finish();
+        } else {
+            lifecycle.record_plain_update();
+        }
     }
 
     #[inline]
@@ -114,8 +182,26 @@ where
         self.map.remove(key)
     }
 
-    /// Detach the stored pair so eviction callbacks and destructors run after unlock.
-    #[cfg(all(feature = "lifecycle", feature = "async"))]
+    /// Reuse a point lookup's routing hash. A custom builder may require a
+    /// second probe, but only after the optimistic lookup misses.
+    pub(crate) fn remove_hashed<Q>(&mut self, key: &Q, hash: u64) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        use hashbrown::hash_map::RawEntryMut;
+        match self
+            .map
+            .raw_entry_mut()
+            .from_key_hashed_nocheck(table_hash(hash), key)
+        {
+            RawEntryMut::Occupied(entry) => Some(entry.remove_entry()),
+            RawEntryMut::Vacant(_) => self.map.remove_entry(key),
+        }
+    }
+
+    /// Detach the stored pair, preserving the key even for an equivalent lookup.
+    #[cfg(all(feature = "async", feature = "lifecycle"))]
     #[inline]
     pub(crate) fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
     where
@@ -137,8 +223,9 @@ impl<K, V, S> Drop for ShardMutation<'_, K, V, S> {
             self.total_len
                 .fetch_sub(self.initial_len - final_len, Ordering::Relaxed);
         }
-        if self.changed || final_len != self.initial_len {
-            self.write_epoch.fetch_add(1, Ordering::Release);
+        if self.version_delta != 0 || final_len != self.initial_len {
+            self.write_epoch
+                .fetch_add(self.version_delta.max(1), Ordering::Release);
         }
     }
 }

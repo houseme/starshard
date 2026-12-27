@@ -9,10 +9,66 @@
 use super::types::ShardData;
 use super::*;
 
+// Keep the non-advanced path identical to the ordinary lock acquisition.
+// Enabled profiling reuses a successful probe, avoiding an unlock/relock race.
+macro_rules! sync_guard {
+    ($map:expr, $target:expr, $lock:expr, $ctx:literal, $mode:ident, $probe:ident, $acquire:ident) => {{
+        #[cfg(not(feature = "advanced"))]
+        {
+            helpers::recover(($lock).$acquire(), $ctx)
+        }
+        #[cfg(feature = "advanced")]
+        {
+            let lock = $lock;
+            let profiler = &$map.profiling;
+            if $map.rebalance_tracker.profiling() {
+                let mut sample =
+                    profiler.start(&$map.rebalance_tracker, $target, LockAccess::$mode);
+                let guard = match lock.$probe() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(error)) => {
+                        sample.recovered = true;
+                        tracing::error!(context = $ctx, "rwlock poisoned");
+                        error.into_inner()
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        sample.contended = true;
+                        let acquired = lock.$acquire();
+                        sample.recovered = acquired.is_err();
+                        helpers::recover(acquired, $ctx)
+                    }
+                };
+                crate::profiling::Guard::new(guard, Some(sample))
+            } else {
+                crate::profiling::Guard::new(helpers::recover(lock.$acquire(), $ctx), None)
+            }
+        }
+    }};
+}
+
+macro_rules! read_lock {
+    ($map:expr, $target:expr, $lock:expr, $ctx:literal) => {
+        sync_guard!($map, $target, $lock, $ctx, Read, try_read, read)
+    };
+}
+macro_rules! write_lock {
+    ($map:expr, $target:expr, $lock:expr, $ctx:literal) => {
+        sync_guard!($map, $target, $lock, $ctx, Write, try_write, write)
+    };
+}
+
 #[cfg(feature = "lifecycle")]
 mod eviction_impl;
 mod rebalance_impl;
 use std::borrow::Borrow;
+
+const POINT_STRIPES: usize = 16;
+thread_local! {
+    static POINT_WORKER: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % POINT_STRIPES
+    };
+}
 
 impl<K, V> ShardedHashMap<K, V, FxBuildHasher>
 where
@@ -23,6 +79,21 @@ where
     #[tracing::instrument(level = "trace")]
     pub fn new(shard_count: usize) -> Self {
         Self::with_shards_and_hasher(shard_count, FxBuildHasher)
+    }
+
+    /// Create a lazy map sized for `capacity` total entries across `shard_count` slots.
+    ///
+    /// As in [`Self::new`], zero slots selects the default. A newly touched
+    /// slot attempts to reserve its rounded-up share. Allocation failure for
+    /// this hint falls back to ordinary growth. Skewed keys may grow sooner.
+    ///
+    /// # Panics
+    /// Panics if the total entry count overflows the supported layout.
+    pub fn with_capacity(capacity: usize, shard_count: usize) -> Self {
+        ShardData::<K, V, FxBuildHasher>::check_capacity(capacity).expect("map capacity overflow");
+        let map = Self::new(shard_count);
+        map.capacity_hint.store(capacity, Ordering::Relaxed);
+        map
     }
 
     /// Create with default hasher and explicit snapshot mode.
@@ -47,11 +118,13 @@ where
         Self {
             snapshot_mode,
             shards: Arc::new(StdRwLock::new(shards)),
-            routing_lock: Arc::new(StdRwLock::new(())),
+            points: Arc::default(),
+            routing_lock: Arc::new(StdRwLock::new(None)),
             snapshot_build_lock: Arc::new(StdMutex::new(())),
             previous_shards: Arc::new(StdRwLock::new(None)),
             hasher,
             shard_count: Arc::new(AtomicUsize::new(count)),
+            capacity_hint: Arc::default(),
             previous_shard_count: Arc::new(AtomicUsize::new(0)),
             total_len: Arc::new(AtomicUsize::new(0)),
             write_epoch: Arc::new(AtomicU64::new(0)),
@@ -62,7 +135,7 @@ where
             #[cfg(feature = "lifecycle")]
             lifecycle_owner: None,
             #[cfg(feature = "advanced")]
-            profiling_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            profiling: Arc::default(),
         }
     }
 
@@ -175,14 +248,126 @@ where
         self.shard_count.load(Ordering::Relaxed)
     }
 
+    /// Try to reserve `ceil(additional / shard_count)` extra entries per active
+    /// shard. Cold slots remain lazy and remember their share as a hint.
+    /// Previous-generation shards only lose entries, so they never grow here.
+    ///
+    /// Tables that need to grow copy their entries before publication. An
+    /// error or a user panic may leave earlier shards enlarged. Logical
+    /// contents, snapshot versions and eviction metrics are unchanged.
+    ///
+    /// # Errors
+    /// Returns [`TryReserveError`] on arithmetic overflow or a failed table
+    /// allocation. Cloning user data can itself allocate or panic.
+    pub fn try_reserve(&self, additional: usize) -> Result<(), TryReserveError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        // Drop replaced tables after every lock, including on unwind.
+        let mut retired = Vec::new();
+        let _routing = read_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_reserve"
+        );
+        let total = self
+            .total_len
+            .load(Ordering::Relaxed)
+            .checked_add(additional)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        ShardData::<K, V, S>::check_capacity(total)?;
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
+        let share = additional.div_ceil(slots.len());
+        for (_index, shard) in initialized_slots(&slots) {
+            write_lock!(self, LockTarget::Shard(_index), shard, "reserve")
+                .reserve_extra(share, &mut retired)?;
+        }
+        self.capacity_hint.fetch_max(additional, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Clear lazy sizing hints and shrink unshared tables in both generations.
+    /// Shards held by a Cow view are skipped to avoid copying live entries.
+    /// Call again after releasing the view to reclaim their spare capacity.
+    /// Empty initialized slots stay initialized.
+    pub fn shrink_to_fit(&self) {
+        let _routing = read_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_shrink"
+        );
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
+        let previous = read_lock!(
+            self,
+            LockTarget::PreviousDirectory,
+            &self.previous_shards,
+            "previous_shards"
+        );
+        self.capacity_hint.store(0, Ordering::Relaxed);
+        for shard in slots
+            .iter()
+            .flatten()
+            .chain(previous.iter().flatten().flatten())
+        {
+            let mut data = helpers::recover(shard.write(), "shrink");
+            if !data.is_retained() {
+                data.shrink_to_fit();
+            }
+        }
+    }
+
     /// Number of allocated active shard slots.
     pub fn initialized_shards(&self) -> usize {
         self.initialized_shard_counts().0
     }
 
+    /// Publish an immutable directory of initialized active shards for point
+    /// reads. The routing guard pins this generation. Values remain live and
+    /// lazy slots fall back to the normal directory until the next publication.
+    /// Returns the number of initialized slots. A resize discards the copy.
+    pub fn publish_read_directory(&self) -> usize {
+        let mut routing = write_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_publish"
+        );
+        let slots = read_lock!(
+            self,
+            LockTarget::Directory,
+            &self.shards,
+            "publish_directory"
+        )
+        .clone();
+        let initialized = slots.iter().flatten().count();
+        let retired = routing.replace(slots);
+        self.rebalance_tracker
+            .set_flag(RebalanceTracker::PUBLISHED, true);
+        drop(routing);
+        drop(retired);
+        initialized
+    }
+
+    /// Release the optional read directory, returning whether one was present.
+    pub fn release_read_directory(&self) -> bool {
+        let mut routing = write_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_publish"
+        );
+        let retired = routing.take();
+        self.rebalance_tracker
+            .set_flag(RebalanceTracker::PUBLISHED, false);
+        drop(routing);
+        retired.is_some()
+    }
+
     fn initialized_shard_counts(&self) -> (usize, usize) {
-        let _routing = std_read_guard(&self.routing_lock, "routing");
-        let slots = std_read_guard(&self.shards, "shards");
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
         (slots.iter().flatten().count(), slots.len())
     }
 
@@ -192,15 +377,20 @@ where
     }
 
     fn get_or_init_shard(&self, index: usize) -> StdShard<K, V, S> {
-        if let Some(shard) = std_read_guard(&self.shards, "shards")[index].as_ref() {
+        if let Some(shard) =
+            read_lock!(self, LockTarget::Directory, &self.shards, "shards")[index].as_ref()
+        {
             return shard.clone();
         }
-        let mut slots = std_write_guard(&self.shards, "shards_init");
+        let mut slots = write_lock!(self, LockTarget::Directory, &self.shards, "shards_init");
         slots[index]
             .get_or_insert_with(|| {
-                Arc::new(StdRwLock::new(ShardData::new(
-                    HashMap::with_hasher(self.hasher.clone()),
+                Arc::new(ShardLock::new(ShardData::empty(
+                    self.hasher.clone(),
                     self.snapshot_mode,
+                    self.capacity_hint
+                        .load(Ordering::Relaxed)
+                        .div_ceil(self.shard_count()),
                 )))
             })
             .clone()
@@ -215,27 +405,39 @@ where
         Q: Eq + Hash + ?Sized,
     {
         let index = self.shard_index(hash);
-        let slots = std_read_guard(&self.shards, "shards");
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
         if let Some(shard) = &slots[index] {
             return Some(shard.clone());
         }
-        let previous = self.previous_shard(hash)?;
-        if !std_read_guard(&previous, "previous_probe").contains_key(key) {
+        let (_slot, previous) = self.previous_shard(hash)?;
+        if !read_lock!(
+            self,
+            LockTarget::PreviousShard(_slot),
+            &previous,
+            "previous_probe"
+        )
+        .contains_key(key)
+        {
             return None;
         }
         drop(slots);
         Some(self.get_or_init_shard(index))
     }
 
-    fn previous_shard(&self, hash: u64) -> Option<StdShard<K, V, S>> {
+    fn previous_shard(&self, hash: u64) -> Option<(usize, StdShard<K, V, S>)> {
         let count = self.previous_shard_count.load(Ordering::Relaxed);
         if count == 0 {
             return None;
         }
         let index = (hash % count as u64) as usize;
-        std_read_guard(&self.previous_shards, "previous_shards")
-            .as_ref()
-            .and_then(|slots| slots[index].clone())
+        read_lock!(
+            self,
+            LockTarget::PreviousDirectory,
+            &self.previous_shards,
+            "previous_shards"
+        )
+        .as_ref()
+        .and_then(|slots| slots[index].clone().map(|shard| (index, shard)))
     }
 
     // Active shard is locked first. Promotion is a physical move, not a new key.
@@ -244,10 +446,41 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        if let Some(shard) = self.previous_shard(hash) {
-            let mut previous = std_write_guard(&shard, "previous_shard");
+        // The active write lock pins both the key and any promotion.
+        // An active hit has no source entry and need not queue on its old shard.
+        if self.previous_shard_count.load(Ordering::Relaxed) != 0
+            && helpers::lookup(active, key, hash).is_none()
+            && let Some((_slot, shard)) = self.previous_shard(hash)
+        {
+            // Foreground promotion can reach an empty target before the mover.
+            // Apply the migration sizing hint under the target lock, outside
+            // the directory and before taking the source lock.
+            if active.capacity() == 0 {
+                let _ = active.try_reserve(self.len().div_ceil(self.shard_count()));
+            }
+            let mut previous = write_lock!(
+                self,
+                LockTarget::PreviousShard(_slot),
+                &shard,
+                "previous_shard"
+            );
             promote_entry(active, &mut previous, key);
         }
+    }
+
+    // Exact under the ordered snapshot guards. A version probe without
+    // those guards is only a hint and must revalidate the captured epoch.
+    // Cached/Cow maps keep single-load cache validation.
+    fn current_epoch(&self) -> u64 {
+        let base = self.write_epoch.load(Ordering::Acquire);
+        if self.snapshot_mode == SnapshotMode::Clone
+            && let Some(points) = self.points.get()
+        {
+            return points.stripes.iter().fold(base, |sum, stripe| {
+                sum.wrapping_add(stripe.writes.load(Ordering::Acquire))
+            });
+        }
+        base
     }
 
     fn record_write(&self, inserted: usize, removed: usize) {
@@ -277,67 +510,49 @@ where
         value.is_some()
     }
 
+    // The caller owns the displaced value before policy hooks run. A panic
+    // therefore unlocks the map before invoking a user destructor.
     #[inline]
     fn tracked_insert(
         &self,
         mutation: &mut ShardMutation<'_, K, V, S>,
         key: K,
         value: V,
-        #[cfg(feature = "lifecycle")] retired: &mut Vec<V>,
-    ) -> Option<V> {
+        hash: Option<u64>,
+        previous: &mut Option<V>,
+    ) {
         #[cfg(feature = "lifecycle")]
         let ticket = self.lifecycle.mutation();
         #[cfg(feature = "lifecycle")]
         let prepared = self.lifecycle.prepare_insert(&key, &value);
-        let previous = mutation.insert(key, value);
+        *previous = match hash {
+            Some(hash) => mutation.insert_routed(key, value, hash),
+            None => mutation.insert(key, value),
+        };
         #[cfg(feature = "lifecycle")]
         {
-            if !self.lifecycle.enabled() {
-                self.lifecycle.record_insert(prepared, previous.is_some());
-                ticket.finish();
-                return previous;
-            }
-            let replaced = self.retire_value(previous, retired);
-            self.lifecycle.record_insert(prepared, replaced);
+            self.lifecycle.record_insert(prepared, previous.is_some());
             ticket.finish();
-            if replaced { retired.pop() } else { None }
         }
-        #[cfg(not(feature = "lifecycle"))]
-        previous
     }
 
     #[inline]
-    fn tracked_remove<Q>(
+    fn tracked_remove(
         &self,
         mutation: &mut ShardMutation<'_, K, V, S>,
-        key: &Q,
-        #[cfg(feature = "lifecycle")] retired: &mut Vec<V>,
-    ) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+        key: &K,
+        previous: &mut Option<V>,
+    ) {
         #[cfg(feature = "lifecycle")]
         let ticket = self.lifecycle.mutation();
-        let previous = mutation.remove(key);
+        *previous = mutation.remove(key);
         #[cfg(feature = "lifecycle")]
         {
-            if !self.lifecycle.enabled() {
-                if previous.is_some() {
-                    self.lifecycle.record_remove(key);
-                }
-                ticket.finish();
-                return previous;
-            }
-            let removed = self.retire_value(previous, retired);
-            if removed {
+            if previous.is_some() {
                 self.lifecycle.record_remove(key);
             }
             ticket.finish();
-            if removed { retired.pop() } else { None }
         }
-        #[cfg(not(feature = "lifecycle"))]
-        previous
     }
 
     #[inline]
@@ -359,12 +574,19 @@ where
     }
 
     fn all_shards(&self) -> Vec<StdShard<K, V, S>> {
-        let mut shards: Vec<_> = std_read_guard(&self.shards, "shards")
+        let mut shards: Vec<_> = read_lock!(self, LockTarget::Directory, &self.shards, "shards")
             .iter()
             .flatten()
             .cloned()
             .collect();
-        if let Some(previous) = std_read_guard(&self.previous_shards, "previous_shards").as_ref() {
+        if let Some(previous) = read_lock!(
+            self,
+            LockTarget::PreviousDirectory,
+            &self.previous_shards,
+            "previous_shards"
+        )
+        .as_ref()
+        {
             shards.extend(previous.iter().flatten().cloned());
         }
         shards
@@ -380,74 +602,382 @@ where
         }
     }
 
-    fn insert_inner(
-        &self,
-        key: K,
-        value: V,
-        #[cfg(feature = "lifecycle")] retired: &mut Vec<V>,
-    ) -> Option<V> {
-        let hash = self.hasher.hash_one(&key);
-        let shard = self.get_or_init_shard(self.shard_index(hash));
-        let mut guard = std_write_guard(&shard, "insert");
+    // Only stable, unconfigured maps may populate the point directory.
+    fn plain_points(&self) -> bool {
+        #[cfg(feature = "lifecycle")]
+        if self.lifecycle.enabled() {
+            return false;
+        }
+        self.rebalance_tracker.plain() && self.previous_shard_count.load(Ordering::Relaxed) == 0
+    }
+
+    // The stripe pins the layout until the operation finishes. Migration
+    // invalidates all slots before publication, so a hit needs no count check.
+    // A queued invalidation owns exclusive routing. Join ordinary routing
+    // on a failed probe and never acquire routing while holding a stripe.
+    #[inline(always)]
+    fn point_directory(&self) -> Option<types::PointGuard<'_, K, V, S>> {
+        if !self.rebalance_tracker.plain() {
+            return None;
+        }
+        let stripes = &self.points.get()?.stripes;
+        let stripe = &stripes[POINT_WORKER.with(|&i| i)];
+        Some((stripe.directory.try_read()?, &stripe.writes))
+    }
+
+    // Only routed operations can populate a slot. Stripe zero owns the
+    // generation's directory, the other stripes link to it on first use.
+    fn remember_point(&self, index: usize, shard: &StdShard<K, V, S>) {
+        if !self.plain_points() {
+            return;
+        }
+        let points = self.points.get_or_init(|| types::PointIndex {
+            stripes: (0..POINT_STRIPES)
+                .map(|_| types::PointStripe {
+                    directory: Default::default(),
+                    writes: AtomicU64::new(0),
+                })
+                .collect(),
+            #[cfg(target_os = "linux")]
+            direct: (0..self.shard_count().min(DEFAULT_SHARDS))
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(slot) = points.direct.get(index)
+            && Arc::ptr_eq(slot.get_or_init(|| shard.clone()), shard)
+        {
+            self.rebalance_tracker.remember_layout(self.shard_count());
+            return;
+        }
+        let stripes = &points.stripes;
+        let first = stripes[0].directory.read();
+        let slots = first.get_or_init(|| {
+            (0..self.shard_count())
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
+        slots[index].get_or_init(|| shard.clone());
+        let worker = POINT_WORKER.with(|&i| i);
+        if worker != 0 {
+            stripes[worker]
+                .directory
+                .read()
+                .get_or_init(|| slots.clone());
+        }
+    }
+
+    // Exclusive routing prevents refills. Drain each stripe before changing
+    // the topology or reading any data for a staged replacement.
+    fn invalidate_points(&self) {
+        if let Some(points) = self.points.get() {
+            #[cfg(target_os = "linux")]
+            if self.rebalance_tracker.retire_layout() {
+                for shard in points.direct.iter().filter_map(|slot| slot.get()) {
+                    drop(helpers::recover(shard.write(), "point_drain"));
+                }
+            }
+            for stripe in &points.stripes {
+                stripe.directory.write().take();
+            }
+        }
+    }
+
+    // Under exclusive routing, transfer table ownership out of the fixed
+    // handles. A delayed reader will find an empty handle or a newer layout.
+    #[cfg(target_os = "linux")]
+    fn detach_direct(&self, slots: &mut [Option<StdShard<K, V, S>>]) {
+        let Some(points) = self.points.get() else {
+            return;
+        };
+        for (cell, slot) in points.direct.iter().zip(slots) {
+            if let Some(shard) = cell.get()
+                && slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, shard))
+            {
+                let mut retired = ShardLock::new(ShardData::Detached);
+                shard.swap_private(&mut retired);
+                *slot = Some(Arc::new(retired));
+            }
+        }
+    }
+
+    // Reuse the handle only when no other owner (for example, a published
+    // directory) can observe the transfer. Otherwise keep the striped path.
+    #[cfg(target_os = "linux")]
+    fn rebind_direct(&self, slots: &mut [Option<StdShard<K, V, S>>]) {
+        let Some(points) = self.points.get() else {
+            return;
+        };
+        for (cell, slot) in points.direct.iter().zip(slots) {
+            if let Some(shard) = cell.get()
+                && let Some(private) = slot.as_mut().and_then(Arc::get_mut)
+            {
+                shard.swap_private(private);
+                *slot = Some(shard.clone());
+            }
+        }
+    }
+
+    // Validate the shard count again *under the shard lock*. A resize can
+    // reuse a count: the same hash then names the same physical slot, whose
+    // current data is authoritative unless the handle is detached.
+    #[cfg(target_os = "linux")]
+    #[inline(always)]
+    fn direct_point(&self, hash: u64) -> Option<types::DirectPoint<'_, K, V, S>> {
+        let count = self.rebalance_tracker.point_layout();
+        let points = self.points.get()?;
+        if count == 0 {
+            return None;
+        }
+        let shard = points.direct.get(helpers::slot(hash, count))?.get()?;
+        Some((points, count, shard))
+    }
+
+    fn insert_inner(&self, key: K, value: V, hash: u64, previous: &mut Option<V>) {
+        let index = self.shard_index(hash);
+        let shard = self.get_or_init_shard(index);
+        self.remember_point(index, &shard);
+        let mut guard = write_lock!(self, LockTarget::Shard(index), &shard, "insert");
+        // With spare space, one destination probe suffices for both an
+        // overwrite and a promotion. Keep retained or full targets on the
+        // staged path so cloning and growth can unwind before detachment.
+        if self.previous_shard_count.load(Ordering::Relaxed) != 0
+            && !guard.is_retained()
+            && guard.len() < guard.capacity()
+        {
+            use hashbrown::hash_map::RawEntryMut;
+            #[cfg(feature = "lifecycle")]
+            let ticket = self.lifecycle.mutation();
+            #[cfg(feature = "lifecycle")]
+            let prepared = self.lifecycle.prepare_insert(&key, &value);
+            let target = &mut **guard;
+            // Cloned shard hashers may use different seeds.
+            let local = target.hasher().hash_one(&key);
+            *previous = match target.raw_entry_mut().from_key_hashed_nocheck(local, &key) {
+                RawEntryMut::Occupied(mut entry) => Some(entry.insert(value)),
+                RawEntryMut::Vacant(entry) => {
+                    let source = self.previous_shard(hash);
+                    let mut old = source.as_ref().map(|(_slot, shard)| {
+                        write_lock!(
+                            self,
+                            LockTarget::PreviousShard(*_slot),
+                            shard,
+                            "previous_shard"
+                        )
+                    });
+                    let pair = old.as_mut().and_then(|old| {
+                        if old.is_retained() && !old.contains_key(&key) {
+                            return None;
+                        }
+                        old.remove_entry(&key)
+                    });
+                    // The active write lock excludes observers of this key.
+                    // No hashing, comparison or growth after source removal.
+                    if let Some((stored, old)) = pair {
+                        entry.insert_hashed_nocheck(local, stored, value);
+                        Some(old)
+                    } else {
+                        entry.insert_hashed_nocheck(local, key, value);
+                        None
+                    }
+                }
+            };
+            self.record_write(usize::from(previous.is_none()), 0);
+            #[cfg(feature = "lifecycle")]
+            {
+                self.lifecycle.record_insert(prepared, previous.is_some());
+                ticket.finish();
+            }
+            return;
+        }
         self.promote_previous(&key, hash, &mut guard);
         let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-        self.tracked_insert(
-            &mut mutation,
-            key,
-            value,
-            #[cfg(feature = "lifecycle")]
-            retired,
-        )
+        self.tracked_insert(&mut mutation, key, value, Some(hash), previous);
+    }
+
+    #[inline]
+    fn insert_pinned(
+        &self,
+        data: &mut ShardData<K, V, S>,
+        writes: &AtomicU64,
+        key: K,
+        value: V,
+        hash: u64,
+        previous: &mut Option<V>,
+    ) {
+        let epoch = if self.snapshot_mode == SnapshotMode::Clone {
+            writes
+        } else {
+            &self.write_epoch
+        };
+        let mut mutation = ShardMutation::new(data, &self.total_len, epoch);
+        self.tracked_insert(&mut mutation, key, value, Some(hash), previous);
     }
 
     /// Inserts a key/value, returning its previous value. Expected O(1).
+    #[inline]
     pub fn insert(&self, key: K, value: V) -> Option<V> {
+        let hash = self.hasher.hash_one(&key);
+        #[cfg(target_os = "linux")]
+        if let Some((points, count, shard)) = self.direct_point(hash) {
+            let mut previous = None;
+            let mut data = helpers::recover(shard.write(), "point_insert");
+            if self.rebalance_tracker.matches_point_layout(count)
+                && !matches!(*data, ShardData::Detached)
+            {
+                let writes = &points.stripes[POINT_WORKER.with(|&i| i)].writes;
+                self.insert_pinned(&mut data, writes, key, value, hash, &mut previous);
+                return previous;
+            }
+        }
+        // Online migration invalidates every stripe before publishing the
+        // new count. A stale hint only takes us through normal routing.
+        #[cfg(target_os = "linux")]
+        if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
+            return self.insert_routed(key, value, hash);
+        }
+        self.insert_striped(key, value, hash)
+    }
+
+    // Keep the second lock and its cleanup off the direct path.
+    #[cfg_attr(target_os = "linux", inline(never))]
+    #[cfg_attr(not(target_os = "linux"), inline)]
+    fn insert_striped(&self, key: K, value: V, hash: u64) -> Option<V> {
+        let mut previous = None;
+        if let Some((pin, writes)) = self.point_directory()
+            && let Some(slots) = pin.get()
+            && let Some(shard) = slots[(hash % slots.len() as u64) as usize].get()
+        {
+            let mut data = helpers::recover(shard.write(), "point_insert");
+            self.insert_pinned(&mut data, writes, key, value, hash, &mut previous);
+            return previous;
+        }
+        self.insert_routed(key, value, hash)
+    }
+
+    #[inline(never)]
+    fn insert_routed(&self, key: K, value: V, hash: u64) -> Option<V> {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        #[cfg(feature = "lifecycle")]
-        let mut retired = Vec::new();
-        let _routing = std_read_guard(&self.routing_lock, "routing");
-        let previous = self.insert_inner(
-            key,
-            value,
-            #[cfg(feature = "lifecycle")]
-            &mut retired,
-        );
+        let mut previous = None;
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
+        self.insert_inner(key, value, hash, &mut previous);
         drop(_routing);
         #[cfg(feature = "lifecycle")]
         self.enforce_eviction_limits();
         previous
     }
 
+    #[inline(always)]
     fn read_inner<Q, R>(&self, key: &Q, read: impl FnOnce(&V) -> R) -> Option<R>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let hash = self.hasher.hash_one(key);
-        let slots = std_read_guard(&self.shards, "shards");
-        if let Some(shard) = slots[self.shard_index(hash)].as_ref().cloned() {
-            drop(slots);
-            let active = std_read_guard(&shard, "read");
-            if let Some(value) = active.get(key) {
-                return self.tracked_read(key, Some(value), read);
+        #[cfg(target_os = "linux")]
+        if let Some((_, count, shard)) = self.direct_point(hash) {
+            let data = helpers::recover(shard.read(), "point_read");
+            if self.rebalance_tracker.matches_point_layout(count)
+                && !matches!(*data, ShardData::Detached)
+            {
+                return self.tracked_read(key, helpers::lookup(&data, key, hash), read);
             }
-            // Keep active locked through fallback so a concurrent promotion
-            // cannot move the entry behind this lookup.
-            let Some(previous) = self.previous_shard(hash) else {
-                return self.tracked_read(key, None, read);
-            };
-            let guard = std_read_guard(&previous, "previous_read");
-            self.tracked_read(key, guard.get(key), read)
-        } else {
-            // Keep directory read access until fallback finishes, preventing a
-            // writer from initializing an active destination and promoting it.
-            let Some(previous) = self.previous_shard(hash) else {
-                return self.tracked_read(key, None, read);
-            };
-            let guard = std_read_guard(&previous, "previous_read");
-            self.tracked_read(key, guard.get(key), read)
         }
+        #[cfg(target_os = "linux")]
+        if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
+            return self.read_routed(key, hash, read);
+        }
+        self.read_striped(key, hash, read)
+    }
+
+    #[cfg_attr(target_os = "linux", inline(never))]
+    #[cfg_attr(not(target_os = "linux"), inline)]
+    fn read_striped<Q, R>(&self, key: &Q, hash: u64, read: impl FnOnce(&V) -> R) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if let Some((pin, _)) = self.point_directory()
+            && let Some(slots) = pin.get()
+            && let Some(shard) = slots[helpers::slot(hash, slots.len())].get()
+        {
+            let data = helpers::recover(shard.point_read(), "point_read");
+            return self.tracked_read(key, helpers::lookup(&data, key, hash), read);
+        }
+        self.read_routed(key, hash, read)
+    }
+
+    // Keep profiled guards out of the uncontended lookup's stack frame.
+    #[inline(never)]
+    fn read_routed<Q, R>(&self, key: &Q, hash: u64, read: impl FnOnce(&V) -> R) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        // Pick the guard representation once per lookup. The common path
+        // keeps only native guards live.
+        macro_rules! native_read {
+            ($_map:expr, $_target:expr, $lock:expr, $ctx:literal) => {
+                helpers::recover(($lock).read(), $ctx)
+            };
+        }
+        macro_rules! lookup {
+            ($guard:ident) => {{
+                let _routing = $guard!(self, LockTarget::Routing, &self.routing_lock, "routing");
+                let index = self.shard_index(hash);
+                let slots;
+                let local;
+                let shard =
+                    if let Some(shard) = _routing.as_ref().and_then(|dir| dir[index].as_ref()) {
+                        Some(shard)
+                    } else {
+                        slots = $guard!(self, LockTarget::Directory, &self.shards, "shards");
+                        local = slots[index].clone();
+                        if local.is_some() {
+                            drop(slots);
+                        }
+                        local.as_ref()
+                    };
+                // Keep either the active guard or the empty slot pinned
+                // through fallback. A concurrent promotion cannot hide a key.
+                let active;
+                if let Some(shard) = shard {
+                    self.remember_point(index, shard);
+                    active = $guard!(self, LockTarget::Shard(index), shard, "read");
+                    if let Some(value) = helpers::lookup(&active, key, hash) {
+                        return self.tracked_read(key, Some(value), read);
+                    }
+                }
+                // Retiring a source slot requires exclusive routing. Borrow
+                // its handle for the lookup instead of updating an Arc count.
+                let count = self.previous_shard_count.load(Ordering::Relaxed);
+                if count != 0 {
+                    let index = helpers::slot(hash, count);
+                    let previous = $guard!(
+                        self,
+                        LockTarget::PreviousDirectory,
+                        &self.previous_shards,
+                        "previous_shards"
+                    );
+                    if let Some(shard) = previous.as_ref().and_then(|slots| slots[index].as_ref()) {
+                        let guard = $guard!(
+                            self,
+                            LockTarget::PreviousShard(index),
+                            shard,
+                            "previous_read"
+                        );
+                        return self.tracked_read(key, helpers::lookup(&guard, key, hash), read);
+                    }
+                }
+                self.tracked_read(key, None, read)
+            }};
+        }
+        #[cfg(feature = "advanced")]
+        if self.rebalance_tracker.profiling() {
+            return lookup!(read_lock);
+        }
+        lookup!(native_read)
     }
 
     /// Fetches a cloned value. Borrowed keys such as `&str` are supported.
@@ -461,18 +991,17 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let _routing = std_read_guard(&self.routing_lock, "routing");
         self.read_inner(key, Clone::clone)
     }
 
     /// Reads a value without cloning it. The callback runs under a shard lock
     /// and must not call back into this map.
+    #[inline]
     pub fn read_with<Q, R>(&self, key: &Q, read: impl FnOnce(&V) -> R) -> Option<R>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let _routing = std_read_guard(&self.routing_lock, "routing");
         self.read_inner(key, read)
     }
 
@@ -487,27 +1016,27 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let _routing = std_read_guard(&self.routing_lock, "routing");
         self.read_inner(key, |_| ()).is_some()
     }
 
-    fn remove_inner<Q>(
-        &self,
-        key: &Q,
-        #[cfg(feature = "lifecycle")] retired: &mut Vec<V>,
-    ) -> Option<V>
+    fn with_existing_shard<Q>(&self, key: &Q, edit: impl FnOnce(&mut ShardData<K, V, S>, u64))
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let hash = self.hasher.hash_one(key);
-        let slots = std_read_guard(&self.shards, "shards");
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
         let shard = slots[self.shard_index(hash)].clone();
         // Pin the active entry (or its empty slot) until fallback commits.
-        // Promoting just to delete could copy an unrelated retained shard.
+        // Avoid promotion and detaching an unrelated retained Cow table.
         let mut active = if let Some(shard) = &shard {
             drop(slots);
-            Some(std_write_guard(shard, "remove"))
+            Some(write_lock!(
+                self,
+                LockTarget::Shard(self.shard_index(hash)),
+                shard,
+                "write_existing"
+            ))
         } else {
             None
         };
@@ -521,21 +1050,47 @@ where
                 data
             }
             _ => {
-                previous = self.previous_shard(hash)?;
-                fallback = std_write_guard(&previous, "previous_remove");
+                let Some((_slot, shard)) = self.previous_shard(hash) else {
+                    return;
+                };
+                previous = shard;
+                fallback = write_lock!(
+                    self,
+                    LockTarget::PreviousShard(_slot),
+                    &previous,
+                    "previous_write_existing"
+                );
                 &mut *fallback
             }
         };
         if guard.is_retained() && !guard.contains_key(key) {
-            return None;
+            return;
         }
-        let mut mutation = ShardMutation::new(guard, &self.total_len, &self.write_epoch);
-        self.tracked_remove(
-            &mut mutation,
-            key,
-            #[cfg(feature = "lifecycle")]
-            retired,
-        )
+        edit(guard, hash);
+    }
+
+    fn detach_pair<Q>(
+        &self,
+        guard: &mut ShardData<K, V, S>,
+        key: &Q,
+        hash: u64,
+        removed: &mut Option<(K, V)>,
+    ) where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        #[cfg(feature = "lifecycle")]
+        let ticket = self.lifecycle.mutation();
+        // The caller owns the detached pair before any policy hook can panic.
+        *removed =
+            ShardMutation::new(guard, &self.total_len, &self.write_epoch).remove_hashed(key, hash);
+        #[cfg(feature = "lifecycle")]
+        {
+            if removed.is_some() {
+                self.lifecycle.record_remove(key);
+            }
+            ticket.finish();
+        }
     }
 
     /// Removes a key, returning its previous value.
@@ -549,20 +1104,38 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.remove_pair(key).map(|(_, value)| value)
+    }
+
+    fn change_existing<Q, R>(
+        &self,
+        key: &Q,
+        edit: impl FnOnce(&mut ShardData<K, V, S>, u64, &mut Option<R>),
+    ) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        #[cfg(feature = "lifecycle")]
-        let mut retired = Vec::new();
-        let _routing = std_read_guard(&self.routing_lock, "routing");
-        let previous = self.remove_inner(
-            key,
-            #[cfg(feature = "lifecycle")]
-            &mut retired,
-        );
-        drop(_routing);
+        let mut result = None;
+        {
+            let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
+            self.with_existing_shard(key, |guard, hash| edit(guard, hash, &mut result));
+        }
         #[cfg(feature = "lifecycle")]
         self.enforce_eviction_limits();
-        previous
+        result
+    }
+
+    pub(crate) fn remove_pair<Q>(&self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.change_existing(key, |guard, hash, removed| {
+            self.detach_pair(guard, key, hash, removed)
+        })
     }
 
     /// Returns the atomic length. In-flight operations may not yet be reflected.
@@ -580,13 +1153,17 @@ where
     pub fn get_or_insert_with<F: FnOnce() -> V>(&self, key: K, f: F) -> V {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        #[cfg(feature = "lifecycle")]
-        let mut retired = Vec::new();
+        let mut displaced = None;
         let value;
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         let hash = self.hasher.hash_one(&key);
         let shard = self.get_or_init_shard(self.shard_index(hash));
-        let mut guard = std_write_guard(&shard, "get_or_insert");
+        let mut guard = write_lock!(
+            self,
+            LockTarget::Shard(self.shard_index(hash)),
+            &shard,
+            "get_or_insert"
+        );
         self.promote_previous(&key, hash, &mut guard);
         if let Some(value) = self.tracked_read(&key, guard.get(&key), Clone::clone) {
             return value;
@@ -594,17 +1171,7 @@ where
         value = f();
         let stored = value.clone();
         let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-        self.retire_value(
-            self.tracked_insert(
-                &mut mutation,
-                key,
-                stored,
-                #[cfg(feature = "lifecycle")]
-                &mut retired,
-            ),
-            #[cfg(feature = "lifecycle")]
-            &mut retired,
-        );
+        self.tracked_insert(&mut mutation, key, stored, None, &mut displaced);
         drop(mutation);
         drop(guard);
         drop(_routing);
@@ -618,51 +1185,203 @@ where
         self.get_or_insert_with(key, f)
     }
 
+    /// Update present values under shard write locks without cloning the inputs.
+    /// Duplicate keys run in input order. Different shards can be visited out
+    /// of order. Committed edits survive cancellation or panic. Callbacks must
+    /// not reenter this map. Capacity enforcement runs once after the batch.
+    pub fn batch_update_with<R>(&self, keys: &[K], update: impl Fn(&mut V) -> R) -> Vec<Option<R>> {
+        self.batch_update_impl::<K, K, R>(keys, update)
+    }
+
+    /// Like batch_update_with, accepting borrowed queries such as a slice of
+    /// string slices for a map keyed by String. The callback runs under lock.
+    pub fn batch_update_borrowed<Q, R>(
+        &self,
+        keys: &[&Q],
+        update: impl Fn(&mut V) -> R,
+    ) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.batch_update_impl::<&Q, Q, R>(keys, update)
+    }
+
+    fn batch_update_impl<T, Q, R>(&self, keys: &[T], update: impl Fn(&mut V) -> R) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        T: std::borrow::Borrow<Q> + Hash,
+    {
+        let mut results = std::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return results;
+        }
+        #[cfg(feature = "lifecycle")]
+        let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
+        {
+            let _routing = read_lock!(
+                self,
+                LockTarget::Routing,
+                &self.routing_lock,
+                "batch_update"
+            );
+            let mut edit = |mutation: &mut ShardMutation<'_, K, V, S>, hash: u64, i: usize| {
+                let key: &Q = keys[i].borrow();
+                mutation.update(
+                    key,
+                    hash,
+                    &update,
+                    &mut results[i],
+                    #[cfg(feature = "lifecycle")]
+                    &self.lifecycle,
+                );
+            };
+            if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
+                for (i, key) in keys.iter().enumerate() {
+                    self.with_existing_shard(key.borrow(), |data, hash| {
+                        edit(
+                            &mut ShardMutation::new(data, &self.total_len, &self.write_epoch),
+                            hash,
+                            i,
+                        )
+                    });
+                }
+            } else {
+                for_batch_shards!(
+                    self,
+                    keys,
+                    read_lock!(self, LockTarget::Directory, &self.shards, "batch_slots"),
+                    |index, slot, positions| {
+                        let Some(shard) = slot else {
+                            continue;
+                        };
+                        let mut data =
+                            write_lock!(self, LockTarget::Shard(index), shard, "batch_update");
+                        if data.is_retained()
+                            && !positions.clone().any(|(i, hash)| {
+                                let key: &Q = keys[i].borrow();
+                                match hash {
+                                    Some(h) => helpers::lookup(&data, key, h).is_some(),
+                                    None => data.contains_key(key),
+                                }
+                            })
+                        {
+                            continue;
+                        }
+                        let mut mutation =
+                            ShardMutation::new(&mut data, &self.total_len, &self.write_epoch);
+                        for (i, hash) in positions {
+                            edit(
+                                &mut mutation,
+                                hash.unwrap_or_else(|| self.hasher.hash_one(&keys[i])),
+                                i,
+                            );
+                        }
+                    }
+                );
+            }
+        }
+        #[cfg(feature = "lifecycle")]
+        {
+            for (key, result) in keys.iter().zip(&results) {
+                if result.is_none() {
+                    self.lifecycle.record_read(key.borrow(), false);
+                }
+            }
+            self.enforce_eviction_limits();
+        }
+        results
+    }
+
+    /// Update an existing value in place once and return the callback's result.
+    ///
+    /// A miss returns `None` without creating a shard. The callback runs under
+    /// the write lock and must not reenter the map. A retained Cow view forces
+    /// a copy of the touched shard. Otherwise the update needs no value clone.
+    /// Every callback invocation invalidates cached snapshots, even on panic.
+    /// A panic preserves changes already made; it does not roll them back.
+    /// With lifecycle tracking a completed hit counts as a read and replacement.
+    pub fn update_with<Q, R>(&self, key: &Q, update: impl FnOnce(&mut V) -> R) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let result = self.change_existing(key, |guard, hash, result| {
+            ShardMutation::new(guard, &self.total_len, &self.write_epoch).update(
+                key,
+                hash,
+                update,
+                result,
+                #[cfg(feature = "lifecycle")]
+                &self.lifecycle,
+            );
+        });
+        #[cfg(feature = "lifecycle")]
+        if result.is_none() {
+            self.lifecycle.record_read(key, false);
+        }
+        result
+    }
+
+    /// Remove and return the stored pair if the predicate accepts it.
+    ///
+    /// The predicate runs once on a hit under the write lock and must not
+    /// reenter the map. Rejection itself does not detach a Cow shard or change
+    /// its version. As with `remove`, only successful removals affect metrics.
+    pub fn remove_if<Q>(&self, key: &Q, predicate: impl FnOnce(&K, &V) -> bool) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.change_existing(key, |guard, hash, removed| {
+            if guard
+                .get_key_value(key)
+                .is_some_and(|(k, v)| predicate(k, v))
+            {
+                self.detach_pair(guard, key, hash, removed);
+            }
+        })
+    }
+
     /// Atomically updates a present value, or removes it when `f` returns None.
     /// The callback must not call back into this map.
     pub fn compute_if_present<F: FnOnce(&V) -> Option<V>>(&self, key: &K, f: F) -> Option<V> {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        #[cfg(feature = "lifecycle")]
-        let mut retired = Vec::new();
+        let mut displaced = None;
         let result;
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         let hash = self.hasher.hash_one(key);
         let Some(shard) = self.shard_for_update(key, hash) else {
             #[cfg(feature = "lifecycle")]
             self.lifecycle.record_read(key, false);
             return None;
         };
-        let mut guard = std_write_guard(&shard, "compute");
+        let mut guard = write_lock!(
+            self,
+            LockTarget::Shard(self.shard_index(hash)),
+            &shard,
+            "compute"
+        );
         self.promote_previous(key, hash, &mut guard);
         result = self.tracked_read(key, guard.get(key), f)?;
         if let Some(value) = result.as_ref() {
             let stored_key = key.clone();
             let stored_value = value.clone();
             let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-            self.retire_value(
-                self.tracked_insert(
-                    &mut mutation,
-                    stored_key,
-                    stored_value,
-                    #[cfg(feature = "lifecycle")]
-                    &mut retired,
-                ),
-                #[cfg(feature = "lifecycle")]
-                &mut retired,
+            self.tracked_insert(
+                &mut mutation,
+                stored_key,
+                stored_value,
+                None,
+                &mut displaced,
             );
         } else {
             let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-            self.retire_value(
-                self.tracked_remove(
-                    &mut mutation,
-                    key,
-                    #[cfg(feature = "lifecycle")]
-                    &mut retired,
-                ),
-                #[cfg(feature = "lifecycle")]
-                &mut retired,
-            );
+            self.tracked_remove(&mut mutation, key, &mut displaced);
         }
         drop(guard);
         drop(_routing);
@@ -677,19 +1396,17 @@ where
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
         #[cfg(feature = "lifecycle")]
         let mut retired = Vec::new();
+        let mut displaced = None;
         // Run caller iterator code before locking, preserving reentrant producers.
-        let entries: Vec<_> = entries.into_iter().collect();
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        let mut entries: Vec<_> = entries.into_iter().collect();
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
             let mut inserted = 0;
             for (key, value) in entries {
+                let hash = self.hasher.hash_one(&key);
+                self.insert_inner(key, value, hash, &mut displaced);
                 inserted += usize::from(!self.retire_value(
-                    self.insert_inner(
-                        key,
-                        value,
-                        #[cfg(feature = "lifecycle")]
-                        &mut retired,
-                    ),
+                    displaced.take(),
                     #[cfg(feature = "lifecycle")]
                     &mut retired,
                 ));
@@ -699,24 +1416,20 @@ where
             self.enforce_eviction_limits();
             return inserted;
         }
-        let buckets =
-            helpers::group_by_shard(entries.into_iter(), self.shard_count(), |(key, _)| {
-                self.hasher.hash_one(key)
-            });
+        let buckets = helpers::group_by_shard(&mut entries, self.shard_count(), |(key, _)| {
+            self.hasher.hash_one(key)
+        });
         let mut inserted = 0;
-        for (index, entries) in buckets {
+        for (index, mut group) in buckets {
+            let entries = group.drain(&mut entries);
             let shard = self.get_or_init_shard(index);
-            let mut guard = std_write_guard(&shard, "batch_insert");
+            self.remember_point(index, &shard);
+            let mut guard = write_lock!(self, LockTarget::Shard(index), &shard, "batch_insert");
             let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
             for (key, value) in entries {
+                self.tracked_insert(&mut mutation, key, value, None, &mut displaced);
                 inserted += usize::from(!self.retire_value(
-                    self.tracked_insert(
-                        &mut mutation,
-                        key,
-                        value,
-                        #[cfg(feature = "lifecycle")]
-                        &mut retired,
-                    ),
+                    displaced.take(),
                     #[cfg(feature = "lifecycle")]
                     &mut retired,
                 ));
@@ -734,50 +1447,50 @@ where
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
         #[cfg(feature = "lifecycle")]
         let mut retired = Vec::new();
-        let keys: Vec<_> = keys.into_iter().collect();
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        let mut displaced = None;
+        let mut pair = None;
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
-            let removed = keys
-                .into_iter()
-                .filter(|key| {
+            let mut removed = 0;
+            for key in keys {
+                self.with_existing_shard(&key, |guard, hash| {
+                    self.detach_pair(guard, &key, hash, &mut pair)
+                });
+                if let Some((_, value)) = pair.take() {
+                    removed += 1;
                     self.retire_value(
-                        self.remove_inner(
-                            key,
-                            #[cfg(feature = "lifecycle")]
-                            &mut retired,
-                        ),
+                        Some(value),
                         #[cfg(feature = "lifecycle")]
                         &mut retired,
-                    )
-                })
-                .count();
+                    );
+                }
+            }
             drop(_routing);
             #[cfg(feature = "lifecycle")]
             self.enforce_eviction_limits();
             return removed;
         }
-        let buckets = helpers::group_by_shard(keys.into_iter(), self.shard_count(), |key| {
+        let buckets = helpers::group_by_shard(&mut keys, self.shard_count(), |key| {
             self.hasher.hash_one(key)
         });
         let mut removed = 0;
-        for (index, keys) in buckets {
-            let shard = std_read_guard(&self.shards, "shards")[index].clone();
+        for (index, mut group) in buckets {
+            let keys = group.drain(&mut keys);
+            let shard =
+                read_lock!(self, LockTarget::Directory, &self.shards, "shards")[index].clone();
             let Some(shard) = shard else {
                 continue;
             };
-            let mut guard = std_write_guard(&shard, "batch_remove");
-            if guard.is_retained() && !keys.iter().any(|key| guard.contains_key(key)) {
+            let mut guard = write_lock!(self, LockTarget::Shard(index), &shard, "batch_remove");
+            if guard.is_retained() && !keys.as_slice().iter().any(|key| guard.contains_key(key)) {
                 continue;
             }
             let mut mutation = ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
             for key in keys {
+                self.tracked_remove(&mut mutation, &key, &mut displaced);
                 removed += usize::from(self.retire_value(
-                    self.tracked_remove(
-                        &mut mutation,
-                        &key,
-                        #[cfg(feature = "lifecycle")]
-                        &mut retired,
-                    ),
+                    displaced.take(),
                     #[cfg(feature = "lifecycle")]
                     &mut retired,
                 ));
@@ -789,10 +1502,43 @@ where
         removed
     }
 
-    /// Gets keys in input order, taking one read lock per active shard.
+    /// Gets keys in input order. Stable layouts take one read lock per touched shard.
     pub fn batch_get(&self, keys: &[K]) -> Vec<Option<V>> {
-        let mut result = vec![None; keys.len()];
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        self.batch_read_with(keys, Clone::clone)
+    }
+
+    /// Project values by reference, returning one result per input position.
+    /// Stable layouts group by shard. Callbacks must not reenter this map.
+    /// Results preserve duplicates and misses. Use a snapshot for a coherent cut.
+    pub fn batch_read_with<R>(&self, keys: &[K], read: impl Fn(&V) -> R) -> Vec<Option<R>> {
+        self.batch_read_impl::<K, K, R>(keys, read)
+    }
+
+    /// Like batch_read_with, accepting borrowed queries such as a slice of
+    /// string slices for a map keyed by String. The callback runs under lock.
+    pub fn batch_read_borrowed<Q, R>(&self, keys: &[&Q], read: impl Fn(&V) -> R) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.batch_read_impl::<&Q, Q, R>(keys, read)
+    }
+
+    fn batch_read_impl<T, Q, R>(&self, keys: &[T], read: impl Fn(&V) -> R) -> Vec<Option<R>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        T: std::borrow::Borrow<Q> + Hash,
+    {
+        match keys {
+            [] => return Vec::new(),
+            [key] => return vec![self.read_with(key.borrow(), &read)],
+            _ => {}
+        }
+        let mut result = std::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<_>>();
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         if self.previous_shard_count.load(Ordering::Relaxed) != 0 {
             // Pin empty slots as well as initialized shards. Keep the active
             // read guard until fallback finishes so promotion cannot hide a key.
@@ -800,52 +1546,88 @@ where
                 .chunks(helpers::MIGRATION_READ_CHUNK)
                 .zip(result.chunks_mut(helpers::MIGRATION_READ_CHUNK))
             {
-                let slots = std_read_guard(&self.shards, "batch_slots");
-                let previous = std_read_guard(&self.previous_shards, "batch_previous");
+                let slots = read_lock!(self, LockTarget::Directory, &self.shards, "batch_slots");
+                let previous = read_lock!(
+                    self,
+                    LockTarget::PreviousDirectory,
+                    &self.previous_shards,
+                    "batch_previous"
+                );
                 let previous = previous
                     .as_ref()
                     .expect("routing pins the previous directory");
                 for (key, out) in chunk.iter().zip(output) {
+                    let key: &Q = key.borrow();
                     let hash = self.hasher.hash_one(key);
                     let active;
                     if let Some(shard) = &slots[(hash % slots.len() as u64) as usize] {
-                        active = std_read_guard(shard, "batch_get");
-                        if let Some(value) = active.get(key) {
-                            *out = self.tracked_read(key, Some(value), Clone::clone);
+                        active = read_lock!(
+                            self,
+                            LockTarget::Shard((hash % slots.len() as u64) as usize),
+                            shard,
+                            "batch_get"
+                        );
+                        if let Some(value) = helpers::lookup(&active, key, hash) {
+                            *out = self.tracked_read(key, Some(value), &read);
                             continue;
                         }
                     }
                     let fallback;
                     let value =
                         if let Some(shard) = &previous[(hash % previous.len() as u64) as usize] {
-                            fallback = std_read_guard(shard, "batch_get");
-                            fallback.get(key)
+                            fallback = read_lock!(
+                                self,
+                                LockTarget::PreviousShard((hash % previous.len() as u64) as usize),
+                                shard,
+                                "batch_get"
+                            );
+                            helpers::lookup(&fallback, key, hash)
                         } else {
                             None
                         };
-                    *out = self.tracked_read(key, value, Clone::clone);
+                    *out = self.tracked_read(key, value, &read);
                 }
             }
             return result;
         }
-        let buckets = helpers::group_by_shard(0..keys.len(), self.shard_count(), |&i| {
-            self.hasher.hash_one(&keys[i])
-        });
-        for (index, positions) in buckets {
-            let shard = std_read_guard(&self.shards, "shards")[index].clone();
-            if let Some(shard) = shard {
-                let guard = std_read_guard(&shard, "batch_get");
-                for position in positions {
-                    let key = &keys[position];
-                    result[position] = self.tracked_read(key, guard.get(key), Clone::clone);
-                }
-            } else {
-                #[cfg(feature = "lifecycle")]
-                for position in positions {
-                    self.lifecycle.record_read(&keys[position], false);
+        // With a single stable shard no routing hashes or position lists
+        // are needed. Keep the result buffer outside the shard guard on unwind.
+        let count = self.shard_count();
+        if count == 1 {
+            let shard = read_lock!(self, LockTarget::Directory, &self.shards, "shards")[0].clone();
+            let guard = shard
+                .as_ref()
+                .map(|shard| read_lock!(self, LockTarget::Shard(0), shard, "batch_get"));
+            for (key, out) in keys.iter().zip(&mut result) {
+                let key: &Q = key.borrow();
+                let value = guard.as_ref().and_then(|data| data.get(key));
+                *out = self.tracked_read(key, value, &read);
+            }
+            return result;
+        }
+        for_batch_shards!(
+            self,
+            keys,
+            read_lock!(self, LockTarget::Directory, &self.shards, "batch_slots"),
+            |index, slot, positions| {
+                if let Some(shard) = slot {
+                    let guard = read_lock!(self, LockTarget::Shard(index), shard, "batch_get");
+                    for (position, hash) in positions {
+                        let key: &Q = keys[position].borrow();
+                        let value = match hash {
+                            Some(h) => helpers::lookup(&guard, key, h),
+                            None => guard.get(key),
+                        };
+                        result[position] = self.tracked_read(key, value, &read);
+                    }
+                } else {
+                    #[cfg(feature = "lifecycle")]
+                    for (position, _) in positions {
+                        self.lifecycle.record_read(keys[position].borrow(), false);
+                    }
                 }
             }
-        }
+        );
         result
     }
 
@@ -857,9 +1639,15 @@ where
         #[cfg(feature = "lifecycle")]
         let mut retired = Vec::new();
         // Exclusive routing prevents promotion between the two shard sets.
-        let _routing = std_write_guard(&self.routing_lock, "routing_retain");
+        let _routing = write_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_retain"
+        );
+        self.invalidate_points();
         for shard in self.all_shards() {
-            let mut guard = std_write_guard(&shard, "retain");
+            let mut guard = helpers::recover(shard.write(), "retain");
             #[cfg(feature = "lifecycle")]
             let ticket = self.lifecycle.mutation();
             let removed = guard.extract_if(|key, value| !predicate(key, value));
@@ -898,30 +1686,46 @@ where
         self.enforce_eviction_limits();
     }
 
-    fn take_all(&self) -> Vec<(K, V)> {
+    pub(crate) fn take_all(&self) -> Vec<(K, V)> {
         // Declare the output first so user destructors run outside the locks
         // even if recording lifecycle metadata panics.
         let mut items = Vec::new();
-        let _routing = std_write_guard(&self.routing_lock, "routing_drain");
-        let shards = self.all_shards();
+        let _routing = write_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_drain"
+        );
+        self.invalidate_points();
+        // Point readers have drained. Keep the directory pinned through commit.
+        let slots = write_lock!(self, LockTarget::Directory, &self.shards, "drain_directory");
+        let mut shards: Vec<_> = slots.iter().flatten().cloned().collect();
+        if let Some(previous) = std_read_guard(&self.previous_shards, "drain_sources").as_ref() {
+            shards.extend(previous.iter().flatten().cloned());
+        }
         items.reserve(self.len());
         // Exclusive routing keeps the prepared allocations unique until drain.
         // A later user Clone panic must not leave a partially emptied map.
         if self.snapshot_mode == SnapshotMode::Cow {
             for shard in &shards {
-                let mut guard = std_write_guard(shard, "prepare_drain");
+                let mut guard = helpers::recover(shard.write(), "prepare_drain");
                 let _: &mut HashMap<_, _, _> = &mut guard;
             }
         }
         #[cfg(feature = "lifecycle")]
         let ticket = self.lifecycle.mutation();
         for shard in &shards {
-            items.extend(std_write_guard(shard, "drain").drain());
+            items.extend(helpers::recover(shard.write(), "drain").drain());
         }
         if !items.is_empty() {
             self.record_write(0, items.len());
         }
-        *std_write_guard(&self.previous_shards, "drain_previous") = None;
+        *write_lock!(
+            self,
+            LockTarget::PreviousDirectory,
+            &self.previous_shards,
+            "drain_previous"
+        ) = None;
         self.previous_shard_count.store(0, Ordering::Relaxed);
         self.rebalance_tracker.finish();
         #[cfg(feature = "lifecycle")]
@@ -934,36 +1738,60 @@ where
         items
     }
 
-    fn capture_view_data(&self, shards: &mut Vec<Arc<HashMap<K, V, S>>>) -> (u64, usize) {
-        let _routing = std_read_guard(&self.routing_lock, "snapshot_routing");
-        let active = std_read_guard(&self.shards, "snapshot_directory");
-        let previous = std_read_guard(&self.previous_shards, "snapshot_previous_directory");
+    fn capture_view_data(
+        &self,
+        shards: &mut crate::snapshot::ViewShards<K, V, S>,
+    ) -> (u64, [usize; 2], usize) {
+        let _routing = read_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "snapshot_routing"
+        );
+        let active = read_lock!(
+            self,
+            LockTarget::Directory,
+            &self.shards,
+            "snapshot_directory"
+        );
+        let previous = read_lock!(
+            self,
+            LockTarget::PreviousDirectory,
+            &self.previous_shards,
+            "snapshot_previous_directory"
+        );
         let initialized = active.iter().flatten().count()
             + previous
                 .as_ref()
                 .map_or(0, |slots| slots.iter().flatten().count());
         let mut guards = Vec::with_capacity(initialized);
-        guards.extend(
-            active
-                .iter()
-                .flatten()
-                .map(|shard| std_read_guard(shard, "snapshot_shard")),
-        );
+        for (index, shard) in initialized_slots(&active) {
+            let guard = read_lock!(self, LockTarget::Shard(index), shard, "snapshot_shard");
+            guards.push((index, guard));
+        }
         if let Some(previous) = previous.as_ref() {
-            guards.extend(
-                previous
-                    .iter()
-                    .flatten()
-                    .map(|shard| std_read_guard(shard, "snapshot_previous_shard")),
-            );
+            for (index, shard) in initialized_slots(previous) {
+                let guard = read_lock!(
+                    self,
+                    LockTarget::PreviousShard(index),
+                    shard,
+                    "snapshot_previous_shard"
+                );
+                guards.push((active.len() + index, guard));
+            }
         }
-        let epoch = self.write_epoch.load(Ordering::Acquire);
-        let shard_count = active.len();
-        shards.reserve_exact(guards.len());
-        for guard in &guards {
-            shards.push(guard.snapshot());
+        let epoch = self.current_epoch();
+        let counts = [active.len(), previous.as_ref().map_or(0, Vec::len)];
+        // All initialized shards are pinned. Empty tables contribute no data
+        // and a retained Cow table would force a detach on its next insert.
+        let len = self.total_len.load(Ordering::Relaxed);
+        shards.reserve(guards.len().min(len));
+        for (slot, guard) in &guards {
+            if !guard.is_empty() {
+                shards.insert(*slot, guard.snapshot());
+            }
         }
-        (epoch, shard_count)
+        (epoch, counts, len)
     }
 
     /// Capture an immutable view with a coherent mutation version and shard count.
@@ -972,14 +1800,14 @@ where
     /// clone each initialized shard. Iteration borrows data without map locks;
     /// retaining a Cow view makes subsequent writes copy its touched shards.
     pub fn snapshot_view(&self) -> SnapshotView<K, V, S> {
-        let mut shards = Vec::new();
+        let mut shards = crate::snapshot::ViewShards::default();
         let builder = self
             .snapshot_build_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (epoch, shard_count) = self.capture_view_data(&mut shards);
+        let (epoch, counts, len) = self.capture_view_data(&mut shards);
         drop(builder);
-        SnapshotView::new(shards, epoch, shard_count)
+        SnapshotView::new(shards, self.hasher.clone(), epoch, counts, len)
     }
 
     // Callers serialize builders before entering this method. Holding the
@@ -991,29 +1819,43 @@ where
         F: Fn(&K, &V) -> T + Send + Sync,
     {
         debug_assert!(items.is_empty());
-        let _routing = std_read_guard(&self.routing_lock, "snapshot_routing");
-        let active = std_read_guard(&self.shards, "snapshot_directory");
-        let previous = std_read_guard(&self.previous_shards, "snapshot_previous_directory");
+        let _routing = read_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "snapshot_routing"
+        );
+        let active = read_lock!(
+            self,
+            LockTarget::Directory,
+            &self.shards,
+            "snapshot_directory"
+        );
+        let previous = read_lock!(
+            self,
+            LockTarget::PreviousDirectory,
+            &self.previous_shards,
+            "snapshot_previous_directory"
+        );
         let initialized = active.iter().flatten().count()
             + previous
                 .as_ref()
                 .map_or(0, |slots| slots.iter().flatten().count());
         let mut guards = Vec::with_capacity(initialized);
-        guards.extend(
-            active
-                .iter()
-                .flatten()
-                .map(|shard| std_read_guard(shard, "snapshot_shard")),
-        );
+        guards.extend(initialized_slots(&active).map(|(_index, shard)| {
+            read_lock!(self, LockTarget::Shard(_index), shard, "snapshot_shard")
+        }));
         if let Some(previous) = previous.as_ref() {
-            guards.extend(
-                previous
-                    .iter()
-                    .flatten()
-                    .map(|shard| std_read_guard(shard, "snapshot_previous_shard")),
-            );
+            guards.extend(initialized_slots(previous).map(|(_index, shard)| {
+                read_lock!(
+                    self,
+                    LockTarget::PreviousShard(_index),
+                    shard,
+                    "snapshot_previous_shard"
+                )
+            }));
         }
-        let epoch = self.write_epoch.load(Ordering::Acquire);
+        let epoch = self.current_epoch();
         let count = guards.iter().map(|guard| guard.len()).sum();
         items.reserve_exact(count);
         #[cfg(feature = "rayon")]
@@ -1067,7 +1909,7 @@ where
         // the snapshot Arc count across cores; no routing lock is involved.
         let cache = std_write_guard(&self.snapshot_cache, "snapshot_cache_capture");
         let (epoch, data) = cache.as_ref()?;
-        (*epoch == self.write_epoch.load(Ordering::Acquire)).then(|| (*epoch, data.clone()))
+        (*epoch == self.current_epoch()).then(|| (*epoch, data.clone()))
     }
 
     fn capture_snapshot(&self) -> CapturedSnapshot<K, V> {
@@ -1075,7 +1917,7 @@ where
             return snapshot;
         }
         let mut items = Vec::new();
-        let mut source_shards = Vec::new();
+        let mut source_shards = crate::snapshot::ViewShards::default();
         // Coalesce expensive cache misses independently of routing. Acquiring
         // this before routing also prevents queued builders from pinning it.
         let builder = self
@@ -1086,12 +1928,12 @@ where
             return snapshot;
         }
         let epoch = if self.snapshot_mode == SnapshotMode::Cow {
-            let (epoch, _) = self.capture_view_data(&mut source_shards);
-            items.reserve_exact(source_shards.iter().map(|shard| shard.len()).sum());
+            let (epoch, _, len) = self.capture_view_data(&mut source_shards);
+            items.reserve_exact(len);
             // Source Arcs preserve the cut while user Clone runs without map locks.
             items.extend(
                 source_shards
-                    .iter()
+                    .values()
                     .flat_map(|shard| shard.iter())
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
@@ -1116,6 +1958,16 @@ where
     /// cache without routing access; only missing or stale data needs rebuilding.
     pub fn shared_snapshot(&self) -> Arc<Vec<(K, V)>> {
         self.capture_snapshot().1
+    }
+
+    /// Discard an obsolete materialized snapshot without building a replacement.
+    /// Returns true if the map released its cached reference. Live views and
+    /// caller-owned snapshots remain valid. The last owner runs destructors
+    /// synchronously, after releasing the cache lock.
+    pub fn release_stale_snapshot(&self) -> bool {
+        let retired = std_write_guard(&self.snapshot_cache, "release_stale_snapshot")
+            .take_if(|(cached, _)| *cached != self.current_epoch());
+        retired.is_some()
     }
 
     /// Iterates owned key/value copies from a stable snapshot. Cached entries
@@ -1148,7 +2000,13 @@ where
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
         #[cfg(feature = "lifecycle")]
         let mut retired = Vec::new();
-        let _routing = std_read_guard(&self.routing_lock, "routing_transaction");
+        let mut displaced = None;
+        let _routing = read_lock!(
+            self,
+            LockTarget::Routing,
+            &self.routing_lock,
+            "routing_transaction"
+        );
         let count = self.shard_count();
         let previous_count = self.previous_shard_count.load(Ordering::Relaxed);
         // Routing stays pinned. Reuse these hashes across generations and
@@ -1168,7 +2026,12 @@ where
             Vec::new()
         } else {
             let previous_indices = helpers::transaction_indices(&hashes, previous_count);
-            let directory = std_read_guard(&self.previous_shards, "previous_shards");
+            let directory = read_lock!(
+                self,
+                LockTarget::PreviousDirectory,
+                &self.previous_shards,
+                "previous_shards"
+            );
             previous_indices
                 .iter()
                 .filter_map(|&i| {
@@ -1181,11 +2044,22 @@ where
         };
         let mut guards: Vec<_> = active
             .iter()
-            .map(|s| std_write_guard(s, "transaction"))
+            .zip(&active_indices)
+            .map(|(s, &index)| write_lock!(self, LockTarget::Shard(index), s, "transaction"))
             .collect();
         let mut previous_guards: Vec<_> = previous
             .iter()
-            .map(|(i, s)| (*i, std_write_guard(s, "transaction_previous")))
+            .map(|(i, s)| {
+                (
+                    *i,
+                    write_lock!(
+                        self,
+                        LockTarget::PreviousShard(*i),
+                        s,
+                        "transaction_previous"
+                    ),
+                )
+            })
             .collect();
         for (op, hash) in txn.ops.into_iter().zip(hashes) {
             let index = (hash % count as u64) as usize;
@@ -1212,14 +2086,9 @@ where
                 TxnOp::Write(key, value) => {
                     let mut mutation =
                         ShardMutation::new(active, &self.total_len, &self.write_epoch);
+                    self.tracked_insert(&mut mutation, key, value, None, &mut displaced);
                     self.retire_value(
-                        self.tracked_insert(
-                            &mut mutation,
-                            key,
-                            value,
-                            #[cfg(feature = "lifecycle")]
-                            &mut retired,
-                        ),
+                        displaced.take(),
                         #[cfg(feature = "lifecycle")]
                         &mut retired,
                     );
@@ -1230,13 +2099,9 @@ where
                     }
                     let mut mutation =
                         ShardMutation::new(active, &self.total_len, &self.write_epoch);
+                    self.tracked_remove(&mut mutation, &key, &mut displaced);
                     self.retire_value(
-                        self.tracked_remove(
-                            &mut mutation,
-                            &key,
-                            #[cfg(feature = "lifecycle")]
-                            &mut retired,
-                        ),
+                        displaced.take(),
                         #[cfg(feature = "lifecycle")]
                         &mut retired,
                     );
@@ -1260,12 +2125,16 @@ where
     {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        #[cfg(feature = "lifecycle")]
-        let mut retired = Vec::new();
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        let mut displaced = None;
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         let hash = self.hasher.hash_one(key);
         let result = if let Some(shard) = self.shard_for_update(key, hash) {
-            let mut guard = std_write_guard(&shard, "cas");
+            let mut guard = write_lock!(
+                self,
+                LockTarget::Shard(self.shard_index(hash)),
+                &shard,
+                "cas"
+            );
             self.promote_previous(key, hash, &mut guard);
             let current = guard.get(key);
             #[cfg(feature = "lifecycle")]
@@ -1276,16 +2145,12 @@ where
                     let stored_value = new.clone();
                     let mut mutation =
                         ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-                    self.retire_value(
-                        self.tracked_insert(
-                            &mut mutation,
-                            stored_key,
-                            stored_value,
-                            #[cfg(feature = "lifecycle")]
-                            &mut retired,
-                        ),
-                        #[cfg(feature = "lifecycle")]
-                        &mut retired,
+                    self.tracked_insert(
+                        &mut mutation,
+                        stored_key,
+                        stored_value,
+                        None,
+                        &mut displaced,
                     );
                     CasResult::Success(new)
                 }
@@ -1311,12 +2176,16 @@ where
     {
         #[cfg(feature = "lifecycle")]
         let _unwind = eviction_impl::OperationUnwind::new(&self.lifecycle);
-        #[cfg(feature = "lifecycle")]
-        let mut retired = Vec::new();
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        let mut displaced = None;
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         let hash = self.hasher.hash_one(key);
         let removed = if let Some(shard) = self.shard_for_update(key, hash) {
-            let mut guard = std_write_guard(&shard, "cas_remove");
+            let mut guard = write_lock!(
+                self,
+                LockTarget::Shard(self.shard_index(hash)),
+                &shard,
+                "cas_remove"
+            );
             self.promote_previous(key, hash, &mut guard);
             let current = guard.get(key);
             #[cfg(feature = "lifecycle")]
@@ -1324,16 +2193,7 @@ where
             if current == Some(expected) {
                 let mut mutation =
                     ShardMutation::new(&mut guard, &self.total_len, &self.write_epoch);
-                self.retire_value(
-                    self.tracked_remove(
-                        &mut mutation,
-                        key,
-                        #[cfg(feature = "lifecycle")]
-                        &mut retired,
-                    ),
-                    #[cfg(feature = "lifecycle")]
-                    &mut retired,
-                );
+                self.tracked_remove(&mut mutation, key, &mut displaced);
                 true
             } else {
                 false
@@ -1367,36 +2227,67 @@ where
     /// Returns the current snapshot only when `version` equals its write epoch.
     #[cfg(feature = "advanced")]
     pub fn snapshot_at_version(&self, version: u64) -> Option<IsolatedSnapshot<K, V>> {
-        if version != self.write_epoch.load(Ordering::Acquire) {
+        if version != self.current_epoch() {
             return None;
         }
         let (captured, data) = self.capture_snapshot();
         (version == captured).then(|| IsolatedSnapshot::from_arc(captured, data))
     }
 
-    /// Lock timing instrumentation is not implemented; returns no samples.
+    /// Return active shard totals for the current generation, ordered by slot.
+    /// Use [`Self::lock_profile_details`] for routing, directories and hold times.
     #[cfg(feature = "advanced")]
     pub fn lock_profiles(&self) -> Vec<LockProfile> {
-        Vec::new()
+        self.profiling
+            .summary(self.rebalance_tracker.generation.load(Ordering::Relaxed))
     }
 
-    /// Reserves the profiling preference. No lock timing samples are collected yet.
+    /// Return a best-effort snapshot of released locks in the latest two layouts.
+    /// Captures foreground key, batch, snapshot and transaction operations and
+    /// online migration. Cache, policy metadata and worker coordination locks
+    /// are excluded. See [`LockProfileDetail`] for timing and cancellation rules.
+    #[cfg(feature = "advanced")]
+    pub fn lock_profile_details(&self) -> Vec<LockProfileDetail> {
+        self.profiling
+            .details(self.rebalance_tracker.generation.load(Ordering::Relaxed))
+    }
+
+    /// Aggregate waits and recording costs across shards, with at most
+    /// twenty rows for two generations, five lock classes and two modes.
+    #[cfg(feature = "advanced")]
+    pub fn lock_wait_breakdown(&self) -> Vec<LockWaitBreakdown> {
+        self.profiling
+            .breakdown(self.rebalance_tracker.generation.load(Ordering::Relaxed))
+    }
+
+    /// Start or stop recording every instrumented acquisition across map clones.
+    /// Disabling preserves existing samples and lets admitted guards finish.
     #[cfg(feature = "advanced")]
     pub fn enable_profiling(&self, enabled: bool) {
-        self.profiling_enabled.store(enabled, Ordering::Relaxed);
+        if enabled {
+            self.profiling.prepare();
+        }
+        self.rebalance_tracker
+            .set_flag(RebalanceTracker::PROFILING, enabled);
+    }
+
+    /// Forget completed samples and ignore in-flight samples admitted before reset.
+    #[cfg(feature = "advanced")]
+    pub fn reset_lock_profiles(&self) {
+        self.profiling.reset();
     }
 
     /// Returns active shard distribution statistics. During migration, entries
     /// still in the previous generation are excluded from active utilization.
     pub fn shard_stats(&self) -> ShardStats {
-        let _routing = std_read_guard(&self.routing_lock, "routing");
-        let slots = std_read_guard(&self.shards, "shards");
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
+        let slots = read_lock!(self, LockTarget::Directory, &self.shards, "shards");
         let mut initialized = 0;
         let mut empty = 0;
         let mut max_load = 0;
         let mut entries = 0;
         for shard in slots.iter().flatten() {
-            let load = std_read_guard(shard, "stats").len();
+            let load = helpers::recover(shard.read(), "stats").len();
             initialized += 1;
             empty += usize::from(load == 0);
             max_load = max_load.max(load);
@@ -1420,13 +2311,13 @@ where
     /// Returns active shard lengths and capacities.
     #[cfg(feature = "lifecycle")]
     pub fn per_shard_load(&self) -> Vec<PerShardLoad> {
-        let _routing = std_read_guard(&self.routing_lock, "routing");
-        std_read_guard(&self.shards, "shards")
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
+        read_lock!(self, LockTarget::Directory, &self.shards, "shards")
             .iter()
             .enumerate()
             .filter_map(|(index, s)| {
                 s.as_ref().map(|s| {
-                    let guard = std_read_guard(s, "stats");
+                    let guard = helpers::recover(s.read(), "stats");
                     PerShardLoad {
                         shard_idx: index,
                         entry_count: guard.len(),
@@ -1440,12 +2331,12 @@ where
     /// Returns allocation statistics including previous-generation shards.
     #[cfg(feature = "lifecycle")]
     pub fn memory_stats(&self) -> MemoryStats {
-        let _routing = std_read_guard(&self.routing_lock, "routing");
+        let _routing = read_lock!(self, LockTarget::Routing, &self.routing_lock, "routing");
         let shards = self.all_shards();
         let mut total_capacity = 0;
         let mut total_entries = 0;
         for shard in &shards {
-            let guard = std_read_guard(shard, "stats");
+            let guard = helpers::recover(shard.read(), "stats");
             total_capacity += guard.capacity();
             total_entries += guard.len();
         }

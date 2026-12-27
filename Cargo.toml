@@ -14,25 +14,28 @@ readme = "README.md"
 resolver = "3"
 
 [dependencies]
-hashbrown = { version = "0.17.2", default-features = false }
+parking_lot = "0.12.5"
+hashbrown = { version = "0.17.2", default-features = false, features = ["raw-entry"] }
 rustc-hash = "2.1.5"
 rayon = { version = "1.12.0", optional = true }
-tokio = { version = "1.54.2", optional = true, default-features = false, features = ["rt", "sync"] }
+tokio = { version = "1.55.0", optional = true, default-features = false, features = ["rt", "sync", "time"] }
 serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
 async-trait = { version = "0.1.92", optional = true }
 tracing = { version = "0.1.45" }
 
 [features]
 default = ["rayon"]
-async = ["dep:tokio", "dep:async-trait"]
+async = ["dep:tokio"]
 rayon = ["dep:rayon", "hashbrown/rayon"]
 serde = ["dep:serde", "hashbrown/serde"]
-lifecycle = ["tokio?/time"]
-advanced = ["dep:async-trait", "tokio?/time"]
-full = ["async", "rayon", "serde", "lifecycle", "advanced"]
+persistence = ["serde", "dep:serde_json"]
+lifecycle = []
+advanced = ["dep:async-trait"]
+full = ["async", "rayon", "serde", "lifecycle", "advanced", "persistence"]
 
 [dev-dependencies]
-tokio = { version = "1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }
 serde_json = "1.0.157"
 async-trait = "0.1.92"
 criterion = "0.8.2"
@@ -57,3 +60,15 @@ name = "snapshot_mode_cow_demo"
 
 [[example]]
 name = "mixed_workload_snapshot_tradeoff_demo"
+
+[[example]]
+name = "roadmap_soak"
+required-features = ["full"]
+
+[[example]]
+name = "access_probe"
+required-features = ["lifecycle"]
+
+[[example]]
+name = "residency_probe"
+required-features = ["lifecycle"]

@@ -166,6 +166,31 @@ fn conditional_update_drop_panic_invalidates_cached_snapshot() {
 }
 
 #[test]
+fn migrating_overwrite_publishes_before_dropping_the_redundant_key() {
+    let incoming = Key {
+        id: 1,
+        stored: true,
+        faults: Arc::default(),
+    };
+    let query = incoming.query();
+    let map = ShardedHashMap::with_snapshot_mode(2, SnapshotMode::Cached);
+    map.insert(query.query(), 10);
+    map.start_rebalance_online(1).unwrap();
+    map.try_reserve(8).unwrap();
+    let before = map.shared_snapshot();
+    let version = map.snapshot_view().version();
+    incoming.faults.drop.store(true, Ordering::Relaxed);
+    assert!(catch_unwind(AssertUnwindSafe(|| map.insert(incoming, 20))).is_err());
+    assert_eq!(map.get(&query), Some(20));
+    assert_eq!(map.snapshot_view().version(), version + 1);
+    assert_eq!(map.shared_snapshot()[0].1, 20);
+    assert_eq!(before[0].1, 10);
+    map.advance_rebalance(2);
+    assert_eq!(map.rebalance_telemetry().moved_entries, 0);
+    assert_eq!(map.len(), 1);
+}
+
+#[test]
 fn replacing_key_drop_panic_publishes_new_value() {
     let faults = Arc::new(Faults::default());
     let key = Key {

@@ -8,8 +8,9 @@ Features
 - `async`: enables `AsyncShardedHashMap` backed by `tokio::sync::RwLock`.
 - `rayon`: enables parallel large synchronous snapshots and optional iterator-builder filtering.
 - `serde` serializes views and supports sync map round trips.
-- `lifecycle` adds capacity policies, maintenance workers, metrics and drain.
-- `advanced` adds transactions, CAS, versioned snapshots and optional async replication.
+- `lifecycle` adds capacity policies, maintenance workers, TTL maps, metrics and drain.
+- `advanced` adds transactions, CAS, versioned snapshots, lock timing, scaling and optional async replication.
+- `persistence` adds a blocking durable map with versioned checkpoints and ordered recovery.
 - `full` enables all of these features.
 
 Serde Semantics
@@ -84,8 +85,9 @@ Limitations
 ------------
 - Supports stop-the-world shard rebalancing via `rebalance_to(...)` and online incremental migration via
   `start_rebalance_online(...)` + `advance_rebalance(...)`.
-- Lifecycle features currently provide introspection/utilities (e.g. per-shard load, drain, memory stats),
-  but do not implement a built-in autonomous TTL eviction engine.
+- TTL maps support optional capacity limits and explicit cleanup. No TTL worker starts automatically.
+- Immediate and timed mutations leave global capacity maintenance pending.
+  Use ordinary writes, a worker or explicit maintenance to enforce limits.
 - Iteration allocates temporary vectors proportional to initialized shards (to snapshot).
 - Not lock-free; large writer pressure can still cause convoying on hot shards.
 
@@ -158,6 +160,7 @@ secure.insert("x".into(), 1);
 "#]
 
 use hashbrown::HashMap;
+pub use hashbrown::TryReserveError;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 use rustc_hash::FxBuildHasher;
@@ -180,6 +183,28 @@ pub mod eviction;
 /// Version 1.0.0 features: Transactions, CAS, replication, and diagnostics.
 #[cfg(feature = "advanced")]
 pub mod advanced;
+
+#[cfg(feature = "advanced")]
+mod profiling;
+#[cfg(feature = "advanced")]
+pub use profiling::{LockAccess, LockClass, LockProfileDetail, LockTarget, LockWaitBreakdown};
+
+/// Opt-in load-based recommendations and supervised resizing.
+#[cfg(feature = "advanced")]
+pub mod autoscale;
+
+/// Expiring maps with explicit expiry and refresh operations.
+#[cfg(feature = "lifecycle")]
+pub mod ttl;
+
+/// Coalesced, bounded same-key loading for synchronous and Tokio callers.
+pub mod loading;
+
+/// Versioned checkpoints and ordered local recovery.
+#[cfg(feature = "persistence")]
+pub mod persistence;
+#[cfg(all(feature = "persistence", feature = "async", feature = "advanced"))]
+pub use core::replication::durable::DurableReplica;
 
 // Re-export key v0.9.0 types
 #[cfg(all(feature = "lifecycle", feature = "async"))]
@@ -215,15 +240,15 @@ mod rebalance;
 mod snapshot;
 mod types;
 
-pub use error::ShardCountError;
+pub use error::{ShardCountError, WouldBlock};
 #[cfg(feature = "async")]
 pub use rebalance::AsyncRebalanceHandle;
 pub(crate) use rebalance::RebalanceTracker;
 pub use rebalance::{
-    RebalanceBatchReport, RebalanceError, RebalanceHandle, RebalanceOptions, RebalanceOutcome,
-    RebalanceReport, RebalanceStatus, RebalanceTelemetry,
+    RebalanceBatchReport, RebalanceError, RebalanceHandle, RebalanceMode, RebalanceOptions,
+    RebalanceOutcome, RebalanceReport, RebalanceStatus, RebalanceTelemetry, RebalanceTimings,
 };
-pub use snapshot::SnapshotView;
+pub use snapshot::{RetainedStats, SnapshotChange, SnapshotView};
 pub use types::{DEFAULT_SHARDS, MAX_SHARDS, ShardStats, SnapshotMode};
 
 /* ============================== Sync Map =============================== */
@@ -240,11 +265,13 @@ where
 {
     snapshot_mode: SnapshotMode,
     shards: StdShardVecArc<K, V, S>,
-    routing_lock: Arc<StdRwLock<()>>,
+    points: core::types::PointRoutes<K, V, S>,
+    routing_lock: core::types::StdRouting<K, V, S>,
     snapshot_build_lock: Arc<StdMutex<()>>,
     previous_shards: Arc<StdRwLock<Option<crate::core::StdShardVec<K, V, S>>>>,
     hasher: S,
     shard_count: Arc<AtomicUsize>,
+    capacity_hint: Arc<AtomicUsize>,
     previous_shard_count: Arc<AtomicUsize>,
     total_len: Arc<AtomicUsize>,
     write_epoch: Arc<AtomicU64>,
@@ -255,13 +282,13 @@ where
     #[cfg(feature = "lifecycle")]
     lifecycle_owner: Option<Arc<crate::eviction::scheduler::SchedulerOwner>>,
     #[cfg(feature = "advanced")]
-    profiling_enabled: Arc<std::sync::atomic::AtomicBool>,
+    profiling: Arc<profiling::Profiler>,
 }
 
 mod core;
 mod entry;
 
-pub use entry::{Entry, OccupiedEntry, VacantEntry};
+pub use entry::{Entry, EntryAction, OccupiedEntry, VacantEntry};
 
 /* ---------------------- Serde for ShardedHashMap ------------------------ */
 
@@ -282,11 +309,12 @@ where
 {
     snapshot_mode: SnapshotMode,
     shards: AsyncShardVecArc<K, V, S>,
-    routing_lock: Arc<TokioRwLock<()>>,
+    routing_lock: core::types::AsyncRouting<K, V, S>,
     snapshot_build_lock: Arc<TokioMutex<()>>,
     previous_shards: Arc<TokioRwLock<Option<crate::core::AsyncShardVec<K, V, S>>>>,
     hasher: S,
     shard_count: Arc<AtomicUsize>,
+    capacity_hint: Arc<AtomicUsize>,
     previous_shard_count: Arc<AtomicUsize>,
     total_len: Arc<AtomicUsize>,
     write_epoch: Arc<AtomicU64>,
@@ -298,7 +326,7 @@ where
     #[cfg(feature = "lifecycle")]
     lifecycle_owner: Option<Arc<crate::eviction::scheduler::SchedulerOwner>>,
     #[cfg(feature = "advanced")]
-    profiling_enabled: Arc<std::sync::atomic::AtomicBool>,
+    profiling: Arc<profiling::Profiler>,
     #[cfg(feature = "advanced")]
     replicas: ReplicaList<K, V>,
     #[cfg(feature = "advanced")]

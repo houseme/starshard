@@ -255,7 +255,7 @@ where
         let ticket = self.lifecycle.mutation();
         entries.reserve(self.len());
         for shard in self.all_shards() {
-            let guard = std_read_guard(&shard, "eviction_reconcile");
+            let guard = helpers::recover(shard.read(), "eviction_reconcile");
             for (key, value) in guard.iter() {
                 let weight = self.lifecycle.weight(key, value);
                 entries.push((Arc::new(key.clone()), weight));
@@ -281,7 +281,7 @@ where
         if !self.lifecycle.dirty()
             && config.max_items_per_shard.is_none()
             && target_count.is_none_or(|target| self.len() <= target)
-            && !self.lifecycle.over_memory_budget()
+            && self.lifecycle.excess_weight() == 0
         {
             self.lifecycle.mark_maintained(observed);
             self.lifecycle.dispatch_callbacks(Vec::new());
@@ -307,12 +307,16 @@ where
                 let mut retry_exclusive = false;
                 for shard in &slots {
                     let Some(shard) = shard else { continue };
-                    if std_read_guard(shard, "eviction_limit").len() <= limit {
+                    if helpers::recover(shard.read(), "eviction_limit").len() <= limit {
                         continue;
                     }
-                    let mut guard = std_write_guard(shard, "eviction_shard");
+                    let mut guard = helpers::recover(shard.write(), "eviction_shard");
                     let candidate_start = candidates.len();
-                    candidates.extend(self.lifecycle.candidates_for_keys(policy, guard.keys()));
+                    candidates.extend(self.lifecycle.candidates_for_keys(
+                        policy,
+                        guard.keys(),
+                        guard.len().saturating_sub(limit),
+                    ));
                     for candidate in &candidates[candidate_start..] {
                         if guard.len() <= limit {
                             break;
@@ -352,27 +356,21 @@ where
         if config.max_items_per_shard.is_some() {
             per_shard.resize(self.shard_count(), 0_usize);
             for shard in self.all_shards() {
-                let guard = std_read_guard(&shard, "eviction_logical_count");
+                let guard = helpers::recover(shard.read(), "eviction_logical_count");
                 for key in guard.keys() {
                     per_shard[self.shard_index(self.hasher.hash_one(key))] += 1;
                 }
             }
         }
-        let mut over_weight = self.lifecycle.over_memory_budget();
-        let over_count = target_count.is_some_and(|target| self.len() > target);
-        if config.max_items_per_shard.is_some() || over_count || over_weight {
-            if config.max_items_per_shard.is_none()
-                && self.lifecycle.memory_budget().is_none()
-                && target_count.is_some_and(|target| self.len().checked_sub(target) == Some(1))
-            {
-                candidates.extend(self.lifecycle.minimum_candidate(policy));
-            } else {
-                candidates = self.lifecycle.candidates(policy);
-            }
-        }
+        // The exclusive cut freezes all weights, including previous shards.
+        let mut excess_weight = self.lifecycle.excess_weight();
+        let excess_count = target_count.map_or(0, |target| self.len().saturating_sub(target));
+        candidates = self
+            .lifecycle
+            .eviction_candidates(policy, excess_count, excess_weight);
         for candidate in &candidates {
             let over_count = target_count.is_some_and(|target| self.len() > target);
-            if config.max_items_per_shard.is_none() && !over_count && !over_weight {
+            if config.max_items_per_shard.is_none() && !over_count && excess_weight == 0 {
                 break;
             }
             let hash = self.hasher.hash_one(&*candidate.key);
@@ -380,25 +378,23 @@ where
             let over_shard = config
                 .max_items_per_shard
                 .is_some_and(|limit| per_shard[index] > limit);
-            if !over_count && !over_shard && !over_weight {
+            if !over_count && !over_shard && excess_weight == 0 {
                 continue;
             }
             if !self.lifecycle.validate(candidate) {
                 continue;
             }
             let active = std_read_guard(&self.shards, "eviction_active")[index].clone();
-            let previous = self.previous_shard(hash);
+            let previous = self.previous_shard(hash).map(|(_, shard)| shard);
             for shard in active.into_iter().chain(previous) {
-                let mut guard = std_write_guard(&shard, "eviction_remove");
+                let mut guard = helpers::recover(shard.write(), "eviction_remove");
                 if !guard.contains_key(&*candidate.key) {
                     continue;
                 }
                 if let Some(entry) = guard.remove_entry(&*candidate.key) {
                     self.record_write(0, 1);
                     self.lifecycle.record_eviction(candidate);
-                    if over_weight {
-                        over_weight = self.lifecycle.over_memory_budget();
-                    }
+                    excess_weight = excess_weight.saturating_sub(candidate.weight as u128);
                     if config.max_items_per_shard.is_some() {
                         per_shard[index] -= 1;
                     }

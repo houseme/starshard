@@ -1,0 +1,41 @@
+[workspace]
+
+[package]
+name = "starshard-compare"
+edition = "2024"
+version = "0.0.0"
+publish = false
+default-run = "starshard-compare"
+
+[features]
+map-defaults = ["starshard/default"]
+cache = ["starshard/lifecycle", "dep:moka", "dep:quick_cache"]
+storage = ["starshard/persistence", "dep:redb"]
+
+[[bin]]
+name = "cache"
+path = "src/bin/cache.rs"
+required-features = ["cache"]
+
+[[bin]]
+name = "storage"
+path = "src/bin/storage.rs"
+required-features = ["storage"]
+
+[dependencies]
+arc-swap = "=1.9.5"
+dashmap = "=6.2.1"
+evmap = "=11.0.0"
+flurry = "=0.5.2"
+moka = { version = "=0.12.16", features = ["sync"], optional = true }
+papaya = "=0.2.5"
+quick_cache = { version = "=1.0.0", optional = true }
+rand = "0.10.5"
+redb = { version = "=5.0.1", optional = true }
+rustc-hash = "2.1.5"
+scc = "=3.9.8"
+serde_json = "1.0.157"
+starshard = { path = "..", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["thread"] }

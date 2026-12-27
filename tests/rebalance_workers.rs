@@ -63,6 +63,27 @@ fn bounded_batches_pause_resume_and_preserve_legacy_shard_counts() {
 }
 
 #[test]
+fn sparse_migration_advances_empty_slots_without_allocating_target_data() {
+    let slots = starshard::MAX_SHARDS;
+    let map = map(slots);
+    let last = (slots - 1) as u64;
+    map.insert(last, 1);
+    map.start_rebalance_online(3).unwrap();
+    assert_eq!(map.advance_rebalance(slots - 1), slots - 1);
+    assert_eq!(map.initialized_shards(), 0);
+    assert_eq!(map.get(&last), Some(1));
+    assert!(map.pause_rebalance());
+    assert_eq!(map.advance_rebalance(1), 0);
+    assert!(map.resume_rebalance());
+    let report = map.advance_rebalance_with_options(&options(1, 0));
+    assert!(report.complete);
+    assert_eq!((report.moved_entries, report.completed_shards), (1, 1));
+    assert_eq!(map.rebalance_telemetry().completed_shards, slots);
+    assert_eq!(map.initialized_shards(), 1);
+    assert_eq!(map.get(&last), Some(1));
+}
+
+#[test]
 fn cooperative_budget_reports_unavoidable_overrun_and_progress() {
     let map = map(1);
     map.batch_insert((0..32).map(|key| (key, key)));
@@ -313,7 +334,7 @@ mod asynchronous {
     #[test]
     fn missing_runtime_returns_typed_error_without_starting_migration() {
         let map = map(1);
-        let mut spawn = Box::pin(map.spawn_rebalance(2, options(1, 0)));
+        let mut spawn = std::pin::pin!(map.spawn_rebalance(2, options(1, 0)));
         assert!(matches!(
             poll_once(spawn.as_mut()),
             std::task::Poll::Ready(Err(RebalanceError::RuntimeUnavailable))
@@ -633,4 +654,71 @@ async fn uniform_async_bounded_migration_reserves_empty_targets_without_value_cl
             Some(16_383)
         );
     }
+}
+
+#[test]
+fn foreground_shared_resize_resumes_and_finishes_both_layouts() {
+    use starshard::RebalanceMode::Shared;
+    let map = map(3);
+    map.batch_insert((0..128).map(|i| (i, i)));
+    let before = map.snapshot_view();
+    map.start_rebalance_online(5).unwrap();
+    assert!(map.pause_rebalance());
+    assert!(
+        map.rebalance_to_with_mode(starshard::MAX_SHARDS + 1, Default::default(), Shared)
+            .is_err()
+    );
+    assert!(map.rebalance_telemetry().paused);
+    let options = RebalanceOptions {
+        batch_size: 7,
+        ..Default::default()
+    };
+    let report = map.rebalance_to_with_mode(2, options, Shared).unwrap();
+    assert_eq!(
+        (report.from_shards, report.to_shards, report.moved_entries),
+        (5, 2, 256)
+    );
+    assert!(map.rebalance_timings().shared_batches >= 19);
+    assert!(map.rebalance_telemetry().complete);
+    assert_eq!(map.snapshot_view().diff(&before).count(), 0);
+    assert_eq!(
+        map.rebalance_to_with_mode(2, Default::default(), Shared)
+            .unwrap()
+            .moved_entries,
+        0
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn cancelling_foreground_shared_resize_leaves_a_resumable_generation() {
+    use starshard::{AsyncShardedHashMap, RebalanceMode::Shared, SnapshotMode};
+    use std::task::{Context, Waker};
+    let map = AsyncShardedHashMap::with_snapshot_mode(1, SnapshotMode::Cow);
+    map.batch_insert((0..128).map(|i| (i, i))).await;
+    let before = map.snapshot_view().await;
+    let options = RebalanceOptions {
+        batch_size: 3,
+        ..Default::default()
+    };
+    tokio::task::yield_now().await;
+    {
+        let mut resize = std::pin::pin!(map.rebalance_to_with_mode(7, options.clone(), Shared));
+        assert!(
+            resize
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(map.rebalance_status().state, "migrating");
+    assert!(map.pause_rebalance().await);
+    assert_eq!(map.insert(0, 42).await, Some(0));
+    map.rebalance_to_with_mode(7, options, Shared)
+        .await
+        .unwrap();
+    assert!(map.rebalance_telemetry().complete);
+    assert!(map.rebalance_timings().shared_batches > 0);
+    assert_eq!(map.snapshot_view().await.diff(&before).count(), 1);
+    assert_eq!(map.get(&0).await, Some(42));
 }

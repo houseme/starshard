@@ -1,6 +1,8 @@
 //! Ordered, bounded primary-first replication and early write acknowledgements.
 
 use super::*;
+#[cfg(feature = "persistence")]
+pub(crate) mod durable;
 use tokio::{
     sync::{OwnedMutexGuard, oneshot},
     task::{JoinHandle, JoinSet},
@@ -10,11 +12,23 @@ use tokio::{
 /// Shared by map clones, without keeping a map alive from a coordinator task.
 #[derive(Default)]
 pub(crate) struct ReplicationState {
-    order: Arc<TokioMutex<()>>,
+    order: Arc<TokioMutex<u64>>,
     worker: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ReplicationState {
+    async fn acquire(&self, deadline: Instant) -> Result<OwnedMutexGuard<u64>, ReplicaError> {
+        let order = timeout_at(deadline, self.order.clone().lock_owned())
+            .await
+            .map_err(|_| ReplicaError::Timeout)?;
+        if *order == u64::MAX {
+            return Err(ReplicaError::Rejected(
+                "replication sequence exhausted".into(),
+            ));
+        }
+        Ok(order)
+    }
+
     fn start(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
         // Register under the lock so an immediately completed worker cannot
         // race a subsequent registration and overwrite its live task handle.
@@ -82,7 +96,7 @@ async fn replicate_to_quorum<K, V>(
     operation: ReplicationOp<K, V>,
     quorum: usize,
     deadline: Instant,
-    order: OwnedMutexGuard<()>,
+    order: OwnedMutexGuard<u64>,
     sender: oneshot::Sender<Result<(), ReplicaError>>,
 ) where
     K: Clone + Send + 'static,
@@ -93,7 +107,12 @@ async fn replicate_to_quorum<K, V>(
     // not release ordering while already spawned replicas are still cancelling.
     let operations: Vec<_> = (0..replicas.len()).map(|_| operation.clone()).collect();
     let mut tasks = JoinSet::new();
+    #[cfg(feature = "persistence")]
+    let sequence = *order;
     for (replica, operation) in replicas.into_iter().zip(operations) {
+        #[cfg(feature = "persistence")]
+        tasks.spawn(async move { replica.replicate_ordered(sequence, operation).await });
+        #[cfg(not(feature = "persistence"))]
         tasks.spawn(async move { replica.replicate(operation).await });
     }
 
@@ -215,12 +234,7 @@ where
         let deadline = Instant::now().checked_add(config.timeout).ok_or_else(|| {
             invalid_configuration("timeout exceeds the supported clock range".into())
         })?;
-        let order = timeout_at(
-            deadline,
-            Arc::clone(&self.replication_state.order).lock_owned(),
-        )
-        .await
-        .map_err(|_| ReplicaError::Timeout)?;
+        let order = self.replication_state.acquire(deadline).await?;
         let old = timeout_at(deadline, self.insert(key.clone(), value.clone()))
             .await
             .map_err(|_| ReplicaError::Timeout)?;
@@ -255,22 +269,13 @@ where
         let deadline = Instant::now().checked_add(config.timeout).ok_or_else(|| {
             invalid_configuration("timeout exceeds the supported clock range".into())
         })?;
-        let order = timeout_at(
-            deadline,
-            Arc::clone(&self.replication_state.order).lock_owned(),
-        )
-        .await
-        .map_err(|_| ReplicaError::Timeout)?;
+        let order = self.replication_state.acquire(deadline).await?;
+        let operation = ReplicationOp::Remove { key: key.clone() };
         let old = timeout_at(deadline, self.remove(key))
             .await
             .map_err(|_| ReplicaError::Timeout)?;
-        self.dispatch_replication(
-            ReplicationOp::Remove { key: key.clone() },
-            config,
-            deadline,
-            order,
-        )
-        .await?;
+        self.dispatch_replication(operation, config, deadline, order)
+            .await?;
         Ok(old)
     }
 
@@ -279,8 +284,14 @@ where
         operation: ReplicationOp<K, V>,
         config: QuorumConfig,
         deadline: Instant,
-        order: OwnedMutexGuard<()>,
+        mut order: OwnedMutexGuard<u64>,
     ) -> Result<(), ReplicaError> {
+        // The primary has committed. Never reuse this slot, even when
+        // fanout fails or the caller drops the acknowledgement future.
+        *order += 1;
+        if config.replica_count == 1 {
+            return Ok(());
+        }
         let replicas = std_read_guard(&self.replicas, "dispatch_replication").clone();
         let (sender, receiver) = oneshot::channel();
         self.replication_state.start(replicate_to_quorum(

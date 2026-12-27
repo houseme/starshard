@@ -1,12 +1,12 @@
 //! Version 0.9.0: Eviction, Metrics, and Advanced Iteration Support
 //!
 //! Capacity policies, logical entry budgets, operation metrics, and maintenance.
-//! Time-based expiration is deliberately separate from capacity eviction.
+//! Use [TTL maps](crate::ttl) for per-entry deadlines combined with these limits.
 
 mod engine;
 pub(crate) mod scheduler;
 
-pub(crate) use engine::LifecycleState;
+pub(crate) use engine::{LifecycleState, policy_rank};
 #[cfg(feature = "async")]
 pub use scheduler::AsyncEvictionHandle;
 pub use scheduler::{
@@ -50,7 +50,7 @@ impl std::fmt::Debug for EvictionPolicy {
 
 /// Configuration for capacity eviction behavior.
 ///
-/// Successful mutations enforce limits after committing. Concurrent, cancelled,
+/// Ordinary mutations enforce limits after committing. Immediate, timed, cancelled,
 /// or panicking operations can leave pending maintenance for a later mutation,
 /// an explicit `enforce_eviction_limits` call, or a periodic worker.
 #[derive(Debug, Clone)]
@@ -174,8 +174,9 @@ type EntryWeigher<K, V> = std::sync::Arc<dyn Fn(&K, &V) -> usize + Send + Sync>;
 pub struct EvictionOptions<K, V> {
     config: EvictionConfig,
     policy: Option<CapacityPolicy>,
+    pub(crate) reuse_window: u64,
     memory_budget: Option<usize>,
-    weigher: Option<EntryWeigher<K, V>>,
+    pub(crate) weigher: Option<EntryWeigher<K, V>>,
 }
 
 impl<K, V> EvictionOptions<K, V> {
@@ -184,6 +185,7 @@ impl<K, V> EvictionOptions<K, V> {
         Self {
             config,
             policy: None,
+            reuse_window: 0,
             memory_budget: None,
             weigher: None,
         }
@@ -194,6 +196,19 @@ impl<K, V> EvictionOptions<K, V> {
     /// Unsupported TTL/custom legacy policies remain errors even with an override.
     pub fn with_policy(mut self, policy: CapacityPolicy) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Give reused entries a bounded recency advantage during LRU eviction.
+    ///
+    /// A second access (including a replacement) adds `events` to the entry's
+    /// last access stamp for ranking only. The clock advances on hits and
+    /// writes. Further hits refresh the same advantage without accumulating it.
+    /// This can protect hot keys during a scan at the cost of slower adaptation
+    /// to a new hot set. Zero (the default) preserves ordinary LRU. FIFO and LFU
+    /// ignore this option. Entry and weight limits always apply.
+    pub fn with_lru_reuse_window(mut self, events: u64) -> Self {
+        self.reuse_window = events;
         self
     }
 
@@ -252,6 +267,7 @@ impl<K, V> Clone for EvictionOptions<K, V> {
         Self {
             config: self.config.clone(),
             policy: self.policy,
+            reuse_window: self.reuse_window,
             memory_budget: self.memory_budget,
             weigher: self.weigher.clone(),
         }
@@ -260,6 +276,7 @@ impl<K, V> Clone for EvictionOptions<K, V> {
 
 /// Additional lifecycle observations, sampled independently of map snapshots.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct EvictionRuntimeStats {
     /// Whether capacity tracking was installed at construction.
     pub enabled: bool,
@@ -280,6 +297,7 @@ pub struct EvictionRuntimeStats {
     /// Callbacks suppressed to prevent synchronous reentrant callback recursion.
     pub suppressed_callbacks: u64,
     /// Most recent committed eviction time.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub last_evict_time: Option<std::time::Instant>,
     /// Latest maintenance duration before callback dispatch and retired-data destruction.
     pub last_eviction_duration: std::time::Duration,
@@ -300,6 +318,7 @@ pub struct ShardEvictionStats {
 
 /// Metrics collected during operation.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct MetricsStats {
     /// Total insert operations
     pub total_inserts: u64,
@@ -314,6 +333,7 @@ pub struct MetricsStats {
     /// Total evictions performed
     pub evictions: u64,
     /// Last eviction time
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     pub last_evict_time: Option<std::time::Instant>,
     /// Current hit rate
     pub hit_rate: f64,
@@ -369,8 +389,13 @@ impl AtomicMetrics {
     /// Create snapshot of current metrics
     #[tracing::instrument(skip(self), level = "trace")]
     pub fn snapshot(&self) -> MetricsStats {
-        let total_gets = self.gets.load(std::sync::atomic::Ordering::Relaxed);
-        let hits = self.hits.load(std::sync::atomic::Ordering::Relaxed);
+        self.snapshot_with_updates(0)
+    }
+
+    fn snapshot_with_updates(&self, updates: u64) -> MetricsStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        let total_gets = self.gets.load(Relaxed).wrapping_add(updates);
+        let hits = self.hits.load(Relaxed).wrapping_add(updates);
         let hit_rate = if total_gets > 0 {
             (hits as f64) / (total_gets as f64)
         } else {
@@ -378,7 +403,7 @@ impl AtomicMetrics {
         };
 
         MetricsStats {
-            total_inserts: self.inserts.load(std::sync::atomic::Ordering::Relaxed),
+            total_inserts: self.inserts.load(Relaxed).wrapping_add(updates),
             total_removes: self.removes.load(std::sync::atomic::Ordering::Relaxed),
             total_gets,
             hits,
@@ -404,6 +429,7 @@ impl AtomicMetrics {
 
 /// Memory utilization statistics.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct MemoryStats {
     /// Number of initialized shards
     pub shards_allocated: usize,
@@ -548,6 +574,7 @@ impl<K, V> ExactSizeIterator for DrainIterator<K, V> {
 
 /// Per-shard load tracking for diagnostics.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize))]
 pub struct PerShardLoad {
     /// Shard index
     pub shard_idx: usize,
