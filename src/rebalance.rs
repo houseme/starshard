@@ -310,6 +310,15 @@ impl RebalanceTracker {
         }
     }
 
+    // The caller already selected a nonzero layout. Comparing the whole
+    // word also rejects any publication or profiling flag set since then.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn matches_point_layout(&self, count: usize) -> bool {
+        debug_assert!((1..=crate::MAX_SHARDS).contains(&count));
+        self.routing.load(Ordering::Acquire) == count as u32
+    }
+
     #[inline]
     pub(crate) fn plain(&self) -> bool {
         self.routing.load(Ordering::Acquire) <= Self::LAYOUT_MASK
@@ -945,7 +954,9 @@ mod tests {
         tracker.remember_layout(crate::MAX_SHARDS);
         assert!(tracker.plain());
         assert_eq!(tracker.point_layout(), crate::MAX_SHARDS);
+        assert!(tracker.matches_point_layout(crate::MAX_SHARDS));
         tracker.set_flag(RebalanceTracker::PUBLISHED, true);
+        assert!(!tracker.matches_point_layout(crate::MAX_SHARDS));
         assert_eq!(tracker.point_layout(), 0);
         assert!(tracker.retire_layout());
         assert!(!tracker.retire_layout());
@@ -954,9 +965,12 @@ mod tests {
         assert_eq!(tracker.point_layout(), 0);
         tracker.set_flag(RebalanceTracker::PUBLISHED, false);
         assert_eq!(tracker.point_layout(), 17);
+        assert!(!tracker.matches_point_layout(crate::MAX_SHARDS));
+        assert!(tracker.matches_point_layout(17));
         #[cfg(feature = "advanced")]
         {
             tracker.set_flag(RebalanceTracker::PROFILING, true);
+            assert!(!tracker.matches_point_layout(17));
             assert!(tracker.retire_layout());
             assert!(tracker.profiling());
             tracker.set_flag(RebalanceTracker::PROFILING, false);

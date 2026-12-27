@@ -822,7 +822,7 @@ where
         if let Some((points, count, shard)) = self.direct_point(hash) {
             let mut previous = None;
             let mut data = helpers::recover(shard.write(), "point_insert");
-            if self.rebalance_tracker.point_layout() == count
+            if self.rebalance_tracker.matches_point_layout(count)
                 && !matches!(*data, ShardData::Detached)
             {
                 let writes = &points.stripes[POINT_WORKER.with(|&i| i)].writes;
@@ -878,7 +878,7 @@ where
         #[cfg(target_os = "linux")]
         if let Some((_, count, shard)) = self.direct_point(hash) {
             let data = helpers::recover(shard.read(), "point_read");
-            if self.rebalance_tracker.point_layout() == count
+            if self.rebalance_tracker.matches_point_layout(count)
                 && !matches!(*data, ShardData::Detached)
             {
                 return self.tracked_read(key, helpers::lookup(&data, key, hash), read);
