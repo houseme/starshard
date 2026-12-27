@@ -274,3 +274,53 @@ async fn dropping_a_pending_leader_never_runs_user_hash_again() {
     assert_eq!(calls.load(Ordering::Relaxed), before);
     assert_eq!(map.in_flight(), 0);
 }
+
+#[test]
+fn plain_invalidation_detaches_residents_and_returns_caller_provenance() {
+    use starshard::loading::LoadSource;
+    let map = LoadingMap::<usize, usize, ()>::new(4, 2);
+    let (_, source) = map.try_get_with_source(1, || Ok(7)).unwrap();
+    assert_eq!(source, LoadSource::Loaded);
+    let (value, source) = map.try_get_with_source(1, || unreachable!()).unwrap();
+    assert_eq!(source, LoadSource::Hit);
+    assert_eq!(map.invalidate_all(), 1);
+    assert!(map.get(&1).is_none());
+    assert_eq!(*value, 7);
+    assert_eq!(map.invalidate_all(), 0);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn invalidation_wakes_waiters_without_reusing_a_live_permit() {
+    use starshard::loading::LoadSource;
+    use std::task::{Context, Waker};
+    let map = LoadingMap::<u64, u64, ()>::new(8, 1);
+    let mut cx = Context::from_waker(Waker::noop());
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let mut leader =
+        std::pin::pin!(map.try_get_with_source_async(1, async { recv.await.unwrap() }));
+    let mut follower = std::pin::pin!(map.try_get_with_source_async(1, async { unreachable!() }));
+    assert!(leader.as_mut().poll(&mut cx).is_pending());
+    assert!(follower.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(map.invalidate_all(), 0);
+    assert_eq!(follower.await, Err(LoadError::Invalidated));
+    assert_eq!(map.in_flight(), 1);
+    assert_eq!(map.try_get_with(1, || Ok(1)), Err(LoadError::Busy));
+    map.insert(1, 42);
+    send.send(Ok(7)).unwrap();
+    assert_eq!(leader.await, Err(LoadError::Invalidated));
+    assert_eq!(map.in_flight(), 0);
+    assert_eq!(map.get(&1).as_deref(), Some(&42));
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let mut leader =
+        std::pin::pin!(map.try_get_with_source_async(2, async { recv.await.unwrap() }));
+    let mut waiter = std::pin::pin!(map.try_get_with_source_async(2, async { unreachable!() }));
+    assert!(leader.as_mut().poll(&mut cx).is_pending());
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    send.send(Ok(3)).unwrap();
+    let (first, source) = leader.await.unwrap();
+    assert_eq!(source, LoadSource::Loaded);
+    let (second, source) = waiter.await.unwrap();
+    assert_eq!(source, LoadSource::Shared);
+    assert!(Arc::ptr_eq(&first, &second));
+}
