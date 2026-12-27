@@ -81,6 +81,12 @@ For a minimal synchronous build, set `default-features = false`. The async API r
 
 `shard_utilization()` reads the fraction of initialized slots as a percentage without locking their data. `shard_stats()` also samples occupancy, empty shards and maximum load. Both describe the active generation. During resizing, `memory_stats()` includes both generations. Tune shard counts using key distribution and contention, since a single hot key still serializes writers.
 
+On the development branch, shard selection still uses the remainder of the original hash. Inside each shard the table folds higher bits into the bucket index, reducing clustering for power-of-two shard counts. Iteration order may change. Stored formats are unchanged.
+
+On Linux, ordinary synchronous reads and inserts can reach a warm shard directly. The index covers the first `min(shard_count, 64)` slots at first use. Each access still locks the data and checks the layout before touching the table. Up to 64 initialized lock handles can stay allocated for the lifetime of the map. Resizing detaches their old tables, waits for in-flight operations and may allocate replacement locks. Other slots and platforms use a lazy directory with 16 striped reader locks. A busy stripe falls back to normal routing. A warm read uses a mask for power-of-two shard counts and a full-width remainder otherwise. Layout changes wait for users of the old directory to finish. Synchronous data shards use `parking_lot` and separate the lock counter from table metadata while preserving recovery after a writer panic. Allow for extra space per initialized shard and a slot index even in sparse maps. Measure throughput, P99 and memory with your key distribution.
+
+In the default `Clone` mode, synchronous point writes accumulate version changes in directory stripes. Snapshot capture sums the counters with all data shards pinned. Resizing and clearing preserve the counters. `Cached` and `Cow` still validate the cache against one version counter.
+
 ## Operations
 
 | Goal | Sync | Tokio |
@@ -132,6 +138,25 @@ Both map types return `Err(WouldBlock)` immediately if a required read lock is u
 
 Call `try_insert(key, value)` and `try_remove(&key)` synchronously on either map. Contention returns the original `Err((key, value))` on insert and `Err(WouldBlock)` on removal. Success returns the previous value inside `Ok`, or `Ok(None)` when absent. Tokio also provides `get_timeout`, `insert_timeout` and `remove_timeout`. Append a `Duration` and use `.await` with a time driver. Timeout returns the same errors as contention. Dropping the future drops its inputs. The budget covers Tokio lock waits. Synchronous user code and policy bookkeeping cannot be preempted. Immediate and timed mutations update weights on commit and can exceed limits until an ordinary mutation, worker or explicit `enforce_eviction_limits()` runs.
 
+On either map, `try_entry` runs a synchronous decision under the write lock. Return `Keep`, `Set` or `Remove` along with an application result. If busy, it returns `Err((key, decide))` with the uncalled closure for retry. Keep the closure short, never reenter the map, and do not await. Capacity sweeps are deferred as with `try_insert`.
+
+```rust
+use starshard::{EntryAction, ShardedHashMap};
+
+let jobs = ShardedHashMap::<u64, u32>::new(8);
+let result = jobs.try_entry(42, |old| {
+    let count = old.copied().unwrap_or(0);
+    if count >= 3 {
+        (EntryAction::Keep, false)
+    } else {
+        (EntryAction::Set(count + 1), true)
+    }
+});
+assert_eq!(result.ok(), Some(true));
+```
+
+Linux direct reads use the normal shard read lock. A striped read holds its directory stripe while probing the shard. On macOS it spins once and retries, then yields once before waiting on a busy shard. On other systems it makes up to three spin retries before waiting. Immediate reads never yield. Tokio falls back to ordinary routing on contention. Both maps use ordinary routing for migration, profiling and configured eviction. Use `batch_read_with` for projections and `batch_update_with` for in-place edits. String maps can take `&[&str]` through `batch_read_borrowed` and `batch_update_borrowed`. Results and duplicate-key edits preserve input order. Keep callbacks short and non-reentrant. Edits can be visible across shards in parts.
+
 `with_capacity(entries, shards)` starts with lazy per-shard hints. `try_reserve(additional)` spreads the requested headroom across active slots. Skew can still trigger growth. `shrink_to_fit()` skips tables retained by Cow views. Reserve and shrink are asynchronous on the Tokio map.
 
 ### Coalescing concurrent misses
@@ -146,7 +171,41 @@ assert_eq!(value.as_str(), "ready");
 # });
 ```
 
-Use `try_get_with` for blocking callers. Both APIs share the same reservations. Only the leader polls the async initializer. Explicit inserts and removals invalidate stale loads. Cancelling the leader wakes waiters with `LoadError::Cancelled`. Wrap the call in a Tokio timeout if needed. The limit applies to distinct active loads, including superseded initializers that have not exited. Resident data is unbounded, and the map has no implicit TTL.
+Use `try_get_with` for blocking callers. Both APIs share the same reservations. Only the leader polls the async initializer. Explicit inserts and removals invalidate stale loads. Cancelling the leader wakes waiters with `LoadError::Cancelled`. Wrap the call in a Tokio timeout if needed. The limit applies to distinct active loads, including superseded initializers that have not exited. The plain `LoadingMap::new` constructor leaves residency unbounded.
+
+Use `try_get_with_source` or `try_get_with_source_async` for per-call attribution. A success is a resident `Hit`, a value `Loaded` by this caller or a `Shared` result from another caller. A load can succeed without admission. `invalidate_all()` clears physical residents and supersedes registered loads. Waiters receive `Invalidated`. Running initializers keep their permits until exit. Notifications run after unlocking, when new entries may already exist.
+
+With `lifecycle`, `try_with_cache` shares residency across sync and Tokio loaders. Reads refresh time-to-idle up to the original TTL. Set `admission_width` to `None` to disable the frequency sketch. Under pressure, a new load must beat each required victim. A rejected load still returns the same value to its callers and increments `cache_stats().unwrap().rejected`. Explicit writes bypass admission. Removal and replacement invalidate earlier loads. Use `clean_expired` for periodic cleanup and `set_removal_callback` for after-unlock notifications. Registration and residency use synchronous locks. No data lock spans a loader.
+
+Before sharing a bounded loading cache, use `set_expiry` to choose the hard lifetime of future writes and successful loads by key and value. The callback runs outside locks. Existing deadlines stay intact and idle resets respect the selected limit. `Duration::ZERO` shares a load without retaining it. On loading caches and both TTL maps, `peek` checks visibility without renewing, promoting or reclaiming a record.
+
+With a weight budget and admission enabled, sketches of at least 256 columns track recently rejected loads. A burst of repeated rejections resets frequency history so a new hot set can compete. This leaves resident values, deadlines and weight limits intact. The extra bitmap takes 512 bytes at width 4,096. False positives can age history early, so check both scan and hot-set hit rates.
+
+```rust
+use starshard::{EvictionConfig, EvictionOptions, loading::{CacheConfig, LoadingMap}};
+use std::time::Duration;
+
+let config = CacheConfig {
+    capacity: EvictionOptions::new(EvictionConfig {
+        max_entries: Some(1_024),
+        background_enabled: false,
+        ..Default::default()
+    }),
+    ttl: Duration::from_secs(600),
+    time_to_idle: Some(Duration::from_secs(60)),
+    admission_width: Some(4_096),
+};
+let mut cache = LoadingMap::<u64, String, ()>::try_with_cache(8, 16, config).unwrap();
+cache.set_expiry(|_, value| {
+    if value.is_empty() { Duration::ZERO } else { Duration::from_secs(300) }
+}).unwrap();
+let (value, source) = cache.try_get_with_source(42, || Ok("ready".to_owned())).unwrap();
+assert_eq!(source, starshard::loading::LoadSource::Loaded);
+assert_eq!(cache.peek(&42).as_deref(), Some(value.as_ref()));
+assert_eq!(cache.cache_stats().unwrap().entries, 1);
+assert_eq!(cache.cache_metadata().unwrap().entries, 1);
+assert_eq!(cache.invalidate_all(), 1);
+```
 
 ## Snapshots
 
@@ -183,6 +242,22 @@ Use `latest.retained_stats([&first, &second], |_, value| value.len())` to count 
 
 Choose the target shard count explicitly. `rebalance_to(target, RebalanceOptions::default())` stages the replacement under exclusive routing. With `background = true` it advances cooperatively and still waits for completion.
 
+The development branch also supports shared routing while resizing in the caller. `RebalanceMode::Shared` always advances in batches, resuming and finishing an existing migration before reaching the requested layout. `moved_entries` counts moves made by this call, excluding other assistants and foreground promotions. On Tokio, append `.await`. Cancellation leaves the migration resumable. `Exclusive` preserves the options of `rebalance_to`.
+
+```rust
+use starshard::{RebalanceMode, RebalanceOptions, ShardedHashMap};
+
+let map = ShardedHashMap::new(8);
+map.insert(42, 7);
+let report = map.rebalance_to_with_mode(
+    16,
+    RebalanceOptions { batch_size: 128, ..Default::default() },
+    RebalanceMode::Shared,
+).unwrap();
+assert_eq!(report.to_shards, 16);
+assert_eq!(map.get(&42), Some(7));
+```
+
 ### Manual online migration
 
 ```rust
@@ -208,7 +283,15 @@ During migration, new writes target the active layout. Reads check active shards
 
 For read-heavy layouts, `publish_read_directory()` atomically publishes an immutable copy of active shard handles under the routing lock. Point reads bypass the directory lock for those slots and still observe live data. Cold slots use normal lookup until republished. Layout replacement invalidates the copy. Call `release_read_directory()` to release it earlier. Both methods use `.await` on Tokio.
 
+During synchronous migration, a foreground promotion that reaches an unallocated table requests its estimated share of the live entries under the destination lock. This can allocate space earlier and avoids repeated copies as later batches fill the table. Migration time budgets are cooperative. Allocations, user code and lock waits can exceed it.
+
+During an online resize, synchronous inserts and batch inserts probe the destination once when it has spare capacity and no retained Cow view. If the source holds the key, the operation moves the stored key and writes the new value directly. Full or shared tables keep their staged growth and copy-on-write paths.
+
+Synchronous shared migration releases the source and destination locks after at most 4 keys per run without a time budget, or 16 keys with a budget. Both modes still respect the overall batch size.
+
 For manual progress, `advance_rebalance_shared(&options)` moves keys under shared routing. Each move locks its destination and rechecks the source, skipping keys already deleted or promoted. Subsequent calls retire empty slots under exclusive routing. Repeat until complete and resume first if paused. Reported intervals include shared work and cannot be interpreted as global pauses.
+
+Use `spawn_rebalance_with_mode(target, options, RebalanceMode::Shared)` or `AutoScaler::set_rebalance_mode` for shared workers. Exclusive batches remain the default. `rebalance_timings()` separates routing waits, shared work including data-lock waits, and exclusive holds. Shared moves report zero for `last_pause_ns`.
 
 `advance_rebalance(n)` counts source slots. `advance_rebalance_with_options` limits entries with `batch_size` and checks `max_pause_ns` at safe boundaries. Zero disables the time cutoff. Lock waits, shard copies and user code can exceed a requested pause. Check `rebalance_telemetry()` for measured pauses and overruns. Progress is published at batch boundaries, including completed moves on cancellation or unwind.
 
@@ -266,7 +349,9 @@ Ordinary sharded map constructors reject legacy TTL settings, custom predicates 
 
 ### Combining TTL and capacity limits
 
-`ttl::TtlMap` and `ttl::AsyncTtlMap` accept manual capacity options with a TTL on each write. Global count or weight limits lock all shards in order. A per-shard limit alone locks only the target shard. Expiration precedes capacity selection. Use `set_removal_callback` to receive `Expired`, `Capacity` or `Explicit` after unlocking. `ttl_stats()` reports these counts and physical occupancy including pending expirations. Each removal advances the version once. Replacing a live value counts as a write. Sliding renewal keeps the content version. A zero TTL retires the record immediately.
+Both TTL maps provide `clear` to remove timers and reset admission history. The count includes expired records, and listeners distinguish expiration from explicit removal. `metadata()` and the loading cache's `cache_metadata()` report table allocations, timer and policy record layouts, and sketch storage separately. Measure tree slack, heap payloads and allocator overhead separately.
+
+`ttl::TtlMap` and `ttl::AsyncTtlMap` accept manual capacity options with a TTL on each write. Global limits use a shared policy index. Writers lock the target, then reacquire the necessary expiry and victim slots in order and recheck the plan. A large expiry wave can still touch every shard. Expiration precedes capacity selection. Use `set_removal_callback` to receive `Expired`, `Capacity` or `Explicit` after unlocking. `ttl_stats()` reports these counts and physical occupancy including pending expirations. Each removal advances the version once. Replacing a live value counts as a write. Sliding renewal keeps the content version. A zero TTL retires the record immediately.
 
 ```rust
 use starshard::{EvictionConfig, EvictionOptions, ttl::TtlMap};
@@ -282,6 +367,7 @@ let ttl = Duration::from_secs(60);
 cache.insert(1, "one".to_owned(), ttl).unwrap();
 cache.insert(2, "two".to_owned(), ttl).unwrap();
 assert_eq!(cache.ttl_stats().evicted, 1);
+assert_eq!(cache.metadata().entries, 1);
 assert_eq!(cache.get_and_refresh(&2, ttl).unwrap().as_deref(), Some("two"));
 ```
 
@@ -323,6 +409,8 @@ assert!(report.worker.is_none());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+`lock_wait_breakdown()` groups by generation, lock class and access in at most 20 rows. Successful waits are classified as immediate, contended or budget-only. Cancellation and collector recording costs are reported separately. Waits include scheduling delays and nested holds overlap.
+
 Lock timing is off by default. `lock_profiles()` summarizes the current active shards. `lock_profile_details()` splits the last two generations by target and access, including wait, hold, cancellation and poison recovery. Tokio counts waits with budget remaining as contention. Waits observed only when the task exhausted its cooperative budget appear separately in `budget_exhausted`. They can include both scheduling and lock delays. Disable to keep completed samples, or use `reset_lock_profiles()` to discard them and ignore older in-flight samples. Instrumentation itself costs time. Internal eviction and replication locks are outside this scope.
 
 Drive `AutoScaler::tick` periodically from your application. Supply current memory usage and a single-hot-key signal. Stable and shrinking layouts use atomic occupancy samples. Only growth candidates with multiple shards scan shard loads for skew. Advice is the default. Call `set_enabled(true)` to allow workers, then retain and join each returned handle. Directory admission checks estimated headroom. Copies during migration can use more memory.
@@ -335,7 +423,35 @@ With `serde`, serialize metric snapshots, lock details and rebalance telemetry d
 
 `DurableMap::commit_batch` synchronizes a sequence of `persistence::Change` operations in one log flush. An interrupted batch can recover a complete prefix. `set_log_limit` caps mutation bytes for the current handle and triggers checkpoint compaction as needed. Reapply it on reopen. Snapshot and staging space are additional.
 
+### Incremental checkpoints and automatic group commit
+
+`checkpoint_incremental()` opts into format 2. It writes nonempty shards once and reuses unchanged files. Quiesce writers and copy the entire directory, including referenced `.part` files. Older readers reject format 2. Call `checkpoint()` before downgrading to return to single-file format 1. Automatic compaction preserves the selected format.
+
+`into_group_commit` bounds group size and collection time. `submit` can block for queue space. Wait for the receipt before acknowledging success. Tokio callers can use `commit_async`. Abandoning a receipt never cancels a queued write. Validation errors reject the collected group. After ambiguous I/O reopen and reconcile the sequence. `finish()` drains and returns the store.
+
+```no_run
+use starshard::persistence::{Change, DurableMap};
+use std::time::Duration;
+
+# fn main() -> std::io::Result<()> {
+let mut store = DurableMap::<u64, String>::open("store")?;
+store.checkpoint_incremental()?;
+let writer = store.into_group_commit(64, Duration::from_millis(2))?;
+let receipt = writer.submit(Change::Insert(42, "ready".to_owned()))?;
+let ack = receipt.wait()?;
+let mut store = writer.finish()?;
+assert!(store.sequence()? >= ack.sequence);
+let stats = store.checkpoint_incremental()?;
+assert_eq!(stats.sequence, store.sequence()?);
+# Ok(())
+# }
+```
+
 ## Benchmarks
+
+For migration P99, append a positive repeat count after `shared` or `exclusive` in [tail_bench](examples/tail_bench.rs). With multiple runs, it pools foreground samples, reports median migration time and keeps each trial. The [soak runner](scripts/run_release_soak.sh) checks process exit and cleanup and records RSS separately.
+
+The [development measurements](ROADMAP_VALIDATION.md) cover DashMap, disabled Tokio diagnostics, weighted hit rates and a small Linux host. With sampling disabled, Tokio point operations check a shared routing flag. TRACE spans and `advanced` lock profiling have independent switches.
 
 The [comparison workspace](compare/README.md) isolates competitor dependencies. The [approved plan](docs/ROADMAP-2.6-2.9.md) describes workload parity and release criteria.
 

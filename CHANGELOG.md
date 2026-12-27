@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Add `rebalance_to_with_mode` to both maps. Callers can complete a shared online resize without managing a worker or a manual loop.
+
+- Add `LoadingMap::invalidate_all` and per-caller load attribution for synchronous and Tokio callers. Both TTL maps now support bulk clearing and structural memory reports.
+- Report waiting, cancellation and collector recording costs by generation and lock class through `lock_wait_breakdown`. Add a concurrent expiry and loading probe.
+
+- Add nonblocking `try_entry` on both maps. A single callback selects keep, set or remove. Busy attempts return ownership of the key and callback.
+- Choose individual lifetimes with `LoadingMap::set_expiry`. Inspect a live value with `peek` on loading caches and synchronous or Tokio TTL maps.
+
+- Add batched projections and in-place updates for owned and borrowed query slices.
+- Combine coalesced loading, TTL, idle expiry, weight limits and optional frequency admission with `LoadingMap::try_with_cache`.
+- Support shared-routing workers and autoscaling with separate migration wait and hold counters.
+- Opt into incremental format-2 checkpoints and bounded automatic group commit. Full checkpoints return to the original file format.
+
 - Add immediate insert and removal on both maps, with Tokio timeouts that return uncommitted insert inputs. These operations defer capacity sweeps.
 - Support manual count and weight limits, removal reasons and occupancy counters on TTL maps.
 - Publish optional read directories, advance one migration source under shared routing and estimate storage retained across multiple snapshot views.
@@ -32,6 +45,40 @@ All notable changes to this project will be documented in this file.
 - Sync and async occupied entries now return the actual stored key from `remove_entry`, including after reinsertion with an equivalent key or during migration.
 
 ### Performance
+
+- On Linux, reach up to 64 warm synchronous shards without acquiring a directory stripe. Validate the layout under the data lock and move retired tables out of reusable handles during resize. Additional slots keep the striped path.
+
+- Combine foreground promotion and overwrite for unshared synchronous migration targets with spare capacity. Preserve the stored key and avoid cloning it or inserting the old value first.
+- Add optional per-worker Linux CPU pinning and report verified affinity in the standalone comparison driver.
+
+- On macOS, retry a contended synchronous point read once, then yield once before blocking. Immediate reads and Tokio keep their existing behavior.
+- Size empty synchronous migration targets before foreground promotion to avoid repeated growth and cloning under the source lock. Release both shard locks every four entries in untimed shared batches.
+
+- Probe the synchronous point directory without waiting for layout invalidation. Use a mask for warm reads with power-of-two shard counts and preserve full-width remainder routing for other layouts.
+
+- Skip source locking on active-generation write hits, including immediate operations. Shared foreground batches no longer require a routing write gate before each batch.
+- Spread synchronous Clone-mode point write accounting over existing directory stripes. Preserve cached view validation.
+
+- Maintain ordinary TTL LRU order through a ring of live record IDs. A hit no longer moves an ordered-tree entry. Keep exact ranking for reuse windows, LFU and FIFO.
+- Reuse the routing hash on overwrite hits for thin owning keys as well as wide keys.
+
+- Reuse the routing hash across a bounded cache miss, flight registration and insertion.
+- Combine dense batch heads and position links in one buffer, and use masking for power-of-two batch layouts.
+
+- Spread initial bucket positions inside each data shard while preserving routing and checkpoint formats. Reuse the routing hash when a Tokio read queues for a busy shard.
+- Reuse TTL hashes for lookups and writes, retain the stored key on replacement, and expire weighted admission rejection history when a smaller entry cap ages the sketch.
+
+- Pin a shared lazy directory through striped locks for synchronous point reads and inserts. Use `parking_lot` for synchronous data shards with writer poison recovery and 128-byte alignment. This adds a dependency and increases per-shard storage.
+- Combine directory publication and profiling flags. Avoid wrapping Tokio point futures when TRACE spans are disabled. Owned-key reads now emit a single entry span.
+- Track repeated admission rejections in weighted loading caches to age stale frequencies after a hot-set switch. Unit budgets and explicit writes retain their admission behavior.
+
+- Borrow initialized shard handles under one directory guard for dense read and update batches. Reuse wide-key routing hashes on overwrites.
+- Publish per-stripe weight summaries with exact overflow fallback. Skip redundant plain LRU ranking work on repeated TTL hits.
+
+- Skip metadata stripes that cannot supply the next LRU or FIFO victim. Reuse routing hashes on wide batched queries and during migration. Publish in-place update counts once per locked shard.
+- Keep unchanged TTL deadlines in place and share the lookup hash with the admission sketch.
+
+- Probe stable plain Tokio maps directly under the directory guard. Recheck global TTL budgets with ordered expiry and eviction indexes, locking only participating shards.
 
 - Reuse routing hashes on point removals with a fallback for different shard seeds.
 

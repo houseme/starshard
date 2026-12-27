@@ -79,6 +79,12 @@ async fn main() {
 
 `shard_utilization()` 仅读取目录，返回已初始化槽位的百分比。`shard_stats()` 还统计条目分布、空分片数和最大负载。两者只反映当前代。迁移期间 `memory_stats()` 会计入新旧两代。选择分片数时应结合键分布和竞争情况，针对同一个热点键的写入仍会串行执行。
 
+开发版仍按原始哈希取余选择分片。分片内部将哈希高位折入桶索引，减少分片数为 2 的幂时的桶聚集。遍历顺序可能变化，持久化格式保持不变。
+
+Linux 稳定布局下，普通同步点读和插入可直接访问已初始化的分片。首次建立索引时覆盖前 `min(分片数, 64)` 个槽位。访问时仍需获取数据锁并复核布局。映射存续期间最多保留 64 个已初始化的锁句柄，换代时会移出旧表，可能需要新建锁。其他槽位和平台按需使用 16 条读锁保护共享目录。目录条带遇忙时回到常规路由。热读命中时，分片数为 2 的幂则使用掩码，其他布局保留完整的 64 位取余。切换布局前会等待使用旧目录的操作退出。同步数据分片使用 `parking_lot`，将锁计数与表元数据分开对齐，并保留写入 panic 后的恢复与诊断。已经初始化的分片会增加内存开销，稀疏大目录也需要额外的槽位索引。请用实际键分布同时测吞吐、P99 和内存。
+
+默认 `Clone` 模式的同步点写在目录条带内累计版本变化，生成快照时在所有数据分片受保护的情况下汇总。扩缩容与清空不会重置计数。`Cached` 和 `Cow` 继续用单个版本计数验证缓存。
+
 ## 常用操作
 
 | 目标 | 同步 | Tokio |
@@ -131,6 +137,25 @@ assert_eq!(jobs.remove_if("queued", |_, n| *n == 3), Some(("queued".into(), 3)))
 
 两端都可以同步调用 `try_insert(key, value)` 和 `try_remove(&key)`。写入遇忙返回原始 `Err((key, value))`，删除遇忙返回 `Err(WouldBlock)`。成功时返回 `Ok(旧值)`，无旧值为 `Ok(None)`。Tokio 的 `get_timeout`、`insert_timeout`、`remove_timeout` 在相应参数后追加 `Duration` 并使用 `.await`，需要开启时间驱动。超时沿用遇忙返回值，取消 Future 会丢弃输入。超时约束 Tokio 锁等待，同步用户代码和策略记账无法抢占。立即和限时写删在提交时更新权重，容量清理由常规修改、维护任务或显式 `enforce_eviction_limits()` 完成。在此之前可能超限。
 
+两种映射的 `try_entry` 都是同步调用。在同一个临界区内，闭包可根据当前值选择 `Keep`、`Set` 或 `Remove` 并返回业务结果。获取不到锁时返回 `Err((key, decide))`，闭包尚未调用，可稍后重试。闭包不能重入映射，也不能等待异步操作。容量维护与 `try_insert` 一样延后执行。
+
+```rust
+use starshard::{EntryAction, ShardedHashMap};
+
+let jobs = ShardedHashMap::<u64, u32>::new(8);
+let result = jobs.try_entry(42, |old| {
+    let count = old.copied().unwrap_or(0);
+    if count >= 3 {
+        (EntryAction::Keep, false)
+    } else {
+        (EntryAction::Set(count + 1), true)
+    }
+});
+assert_eq!(result.ok(), Some(true));
+```
+
+Linux 直接索引命中后使用常规分片读锁。通过目录条带访问时，同步热读在条带保护下尝试读取分片。macOS 上遇忙时短暂自旋后重试一次，仍遇忙则让出一次执行机会，再按常规方式等待读锁。其他平台保留最多三次自旋重试。立即读不会让步。Tokio 遇到争用时回到常规路由。迁移期间、启用锁采集或配置淘汰时，两端均使用常规路由。用 `batch_read_with` 批量投影、`batch_update_with` 批量原地更新，按输入位置返回结果。对于 `String` 键，可向 `batch_read_borrowed` 和 `batch_update_borrowed` 直接传入 `&[&str]`。同键按输入顺序处理，跨分片不保证原子性。闭包须简短且不得重入。
+
 `with_capacity(预期条目数, 分片数)` 保留惰性分配。`try_reserve(额外条目数)` 按活动槽均摊预留，分布倾斜仍可能触发扩容。`shrink_to_fit()` 跳过仍被 Cow 视图持有的表。Tokio 版预留、收缩均需等待。
 
 ### 合并同键加载
@@ -145,7 +170,41 @@ assert_eq!(value.as_str(), "ready");
 # });
 ```
 
-同步调用方使用 `try_get_with`，两端共享同一轮加载。仅发起方执行初始化，主动写入或删除会阻止旧加载结果回填。取消发起方会令等待者收到 `LoadError::Cancelled`，需要超时时可在调用处使用 Tokio 的超时机制。上限约束尚未结束的加载，含被覆盖后仍在执行的初始化。当前不限制驻留值数量，也不隐式启用 TTL。
+同步调用方使用 `try_get_with`，两端共享同一轮加载。仅发起方执行初始化，主动写入或删除会阻止旧加载结果回填。取消发起方会令等待者收到 `LoadError::Cancelled`，需要超时时可在调用处使用 Tokio 的超时机制。上限约束尚未结束的加载，含被覆盖后仍在执行的初始化。`LoadingMap::new` 只限制在途数量。
+
+需要区分请求来源时，使用 `try_get_with_source` 或 `try_get_with_source_async`。成功结果分别标记为驻留命中 `Hit`、本次调用回源 `Loaded` 或复用其他调用的结果 `Shared`。返回加载值并不保证已经驻留。`invalidate_all()` 清除物理记录并使已登记的加载失效。等待者收到 `Invalidated`，尚未退出的加载仍占用许可。监听器在解锁后执行，此时可能已有新值。
+
+启用 `lifecycle` 后，`try_with_cache` 让同步和 Tokio 加载共用 TTL、空闲期限 TTI、权重与容量策略。命中续期不超过最初的 TTL。可选的 `admission_width` 控制频率估算表，设为 `None` 时关闭。容量不足时，加载键的估算频率须超过每个候选受害键。拒绝驻留时同轮调用仍收到结果，`cache_stats().unwrap().rejected` 记录次数。主动写入绕过准入，删除和覆盖阻止旧加载回填。可用 `clean_expired` 定期回收，`set_removal_callback` 在解锁后通知。加载期间不持锁，登记和驻留管理使用同步锁。
+
+在共享加载缓存前，可用 `set_expiry` 按键和值选择后续写入或成功加载的硬期限。回调在锁外运行，已有记录不变，空闲续期仍受该期限约束。`Duration::ZERO` 允许同轮共享，但不保留加载结果。`peek` 可查看加载缓存和两种 TTL 映射中的有效值，不续期、不调整淘汰顺序，也不清理过期记录。
+
+配置权重预算并开启准入后，每个宽度至少为 256 列的频率表会额外记录近期被拒的键。短时间内重复被拒的请求足够多时，缓存会清空历史频次，给新热点重新竞争的机会。驻留值、过期时间和容量限制保持不变。宽度 4,096 时额外位图为 512 B。位图可能误判，建议同时检查扫描和热点切换的命中率。
+
+```rust
+use starshard::{EvictionConfig, EvictionOptions, loading::{CacheConfig, LoadingMap}};
+use std::time::Duration;
+
+let config = CacheConfig {
+    capacity: EvictionOptions::new(EvictionConfig {
+        max_entries: Some(1_024),
+        background_enabled: false,
+        ..Default::default()
+    }),
+    ttl: Duration::from_secs(600),
+    time_to_idle: Some(Duration::from_secs(60)),
+    admission_width: Some(4_096),
+};
+let mut cache = LoadingMap::<u64, String, ()>::try_with_cache(8, 16, config).unwrap();
+cache.set_expiry(|_, value| {
+    if value.is_empty() { Duration::ZERO } else { Duration::from_secs(300) }
+}).unwrap();
+let (value, source) = cache.try_get_with_source(42, || Ok("ready".to_owned())).unwrap();
+assert_eq!(source, starshard::loading::LoadSource::Loaded);
+assert_eq!(cache.peek(&42).as_deref(), Some(value.as_ref()));
+assert_eq!(cache.cache_stats().unwrap().entries, 1);
+assert_eq!(cache.cache_metadata().unwrap().entries, 1);
+assert_eq!(cache.invalidate_all(), 1);
+```
 
 ## 快照
 
@@ -182,6 +241,22 @@ assert_ne!(before.version(), map.snapshot_view().version());
 
 调用者指定目标分片数。`rebalance_to(target, RebalanceOptions::default())` 在独占路由锁期间准备新布局。设置 `background = true` 时分批推进，方法仍会等待迁移完成。
 
+开发版可在当前调用中选择共享路由并等待迁移完成。`RebalanceMode::Shared` 始终分批推进，先恢复并完成已有迁移，再到达目标布局。返回的 `moved_entries` 仅统计本次调用实际搬迁的记录，不计其他工作者和前台提升。Tokio 版本在调用后加 `.await`，取消后可继续推进。`Exclusive` 沿用 `rebalance_to` 的配置。
+
+```rust
+use starshard::{RebalanceMode, RebalanceOptions, ShardedHashMap};
+
+let map = ShardedHashMap::new(8);
+map.insert(42, 7);
+let report = map.rebalance_to_with_mode(
+    16,
+    RebalanceOptions { batch_size: 128, ..Default::default() },
+    RebalanceMode::Shared,
+).unwrap();
+assert_eq!(report.to_shards, 16);
+assert_eq!(map.get(&42), Some(7));
+```
+
 ### 手动在线迁移
 
 ```rust
@@ -203,11 +278,19 @@ assert_eq!(map.len(), 1_000);
 assert_eq!(map.shard_count(), 32);
 ```
 
+同步迁移期间，如果前台操作先于搬迁任务将旧键移入尚未分配存储的目标表，会在目标分片锁内按当前总长度和分片数预留容量。此举可能提前分配内存，可减少后续批次扩容时的重复复制。时间预算按提交边界检查，分配、用户代码和锁等待都可能造成超时。
+
+同步在线迁移时，普通插入和批量插入在目标表仍有空位、且未被 Cow 视图共享时，只查一次目标表。若键仍在旧代，直接移动原键并写入新值，保持键身份、长度与版本计数。目标表已满或仍被视图引用时走原有复制和扩容流程。
+
+同步共享迁移时，无时间预算的批次每次持有源和目标分片锁最多搬迁 4 个键，有时间预算时最多 16 个键。两种方式都受整批键数上限约束。
+
 迁移开始后，新写入进入当前代。读取先查当前代，未命中时回查上一代。普通 `remove`、`remove_borrowed` 和 `batch_remove` 直接从键所在的一代删除，省去搬迁和创建空目标分片的开销。批量读取分组持有目录锁，冷分片可以在组间初始化。
 
 读多写少时可调用 `publish_read_directory()`，在路由锁内发布当前分片引用的不可变副本。点查已发布槽位时跳过目录锁，数据仍实时可见。未初始化槽位按需回查，重新发布可纳入新槽位。切换布局自动失效，或用 `release_read_directory()` 主动释放。Tokio 版这两个方法都需要 `.await`。
 
 可用 `advance_rebalance_shared(&options)` 逐批手动推进。搬迁时持有共享路由，先锁目标，再复核来源，跳过已删除或已搬迁的键。后续调用在独占路由下回收空槽。重复调用直到完成，暂停时先恢复。此模式的耗时包含共享路由下的搬迁，不能当作全局停顿。
+
+后台任务可选 `spawn_rebalance_with_mode(target, options, RebalanceMode::Shared)`，自动扩缩容使用 `AutoScaler::set_rebalance_mode`。默认仍为独占批次。用 `rebalance_timings()` 分开读取路由等待、共享工作和独占时间。共享时间包含等待数据锁，`last_pause_ns` 在共享搬迁时为零。
 
 `advance_rebalance(n)` 按源槽位计数。`advance_rebalance_with_options` 通过 `batch_size` 限制条目数，在安全提交边界检查 `max_pause_ns`。传入 0 关闭时间限制。锁等待、分片复制和用户代码可能使实际耗时超过预算，可用 `rebalance_telemetry()` 查看实测暂停时间和超限次数。进度在批次边界公布，取消或异常展开时也会计入已经完成的搬迁。
 
@@ -261,11 +344,13 @@ assert_eq!(cache.get_borrowed("first"), None);
 - **回调**　`set_evict_callback` 在释放数据锁和元数据锁后同步执行，允许重新访问 map。回调 panic 会被隔离，同线程嵌套通知会被抑制。`clear_evict_callback` 移除回调。
 - **指标**　即使没有配置容量策略，`metrics_snapshot()` 和 `reset_metrics()` 也可读取或重置按元素累计的共享计数器。各计数器独立采样，核对精确总数时应先停止写入。
 
-普通分片映射的容量构造器拒绝旧版 TTL 选项、自定义淘汰谓词，以及相互冲突的数量限制。启用容量策略的映射 会在执行副本写入前拒绝该请求。
+普通分片映射的容量构造器拒绝旧版 TTL 选项、自定义淘汰谓词，以及相互冲突的数量限制。启用容量策略的映射会在执行副本写入前拒绝该请求。
 
 ### 联合使用过期和容量限制
 
-`ttl::TtlMap` 和 `ttl::AsyncTtlMap` 接受手动容量选项，每次写入单独指定 TTL。全局条数或权重限制按顺序锁定全部分片，仅设分片上限时只锁目标分片。先清理到期项，再按策略淘汰。通过 `set_removal_callback` 在锁外接收 `Expired`、`Capacity` 或 `Explicit`，`ttl_stats()` 按原因计数并报告尚未回收的物理占用。每次物理移除推进一次版本。覆盖存活值只计写入，滑动续期保持内容版本，零 TTL 立即回收。
+两种 TTL 映射的 `clear` 都会清空计时器和准入历史，按过期或显式移除分类，返回移除的物理记录数。`metadata()` 和加载缓存的 `cache_metadata()` 分开报告表分配、计时器和策略记录布局以及准入统计数组。树节点空位、用户堆载荷和分配器开销需要另测。
+
+`ttl::TtlMap` 和 `ttl::AsyncTtlMap` 接受手动容量选项，每次写入单独指定 TTL。全局限制使用共享策略索引，先锁目标分片，再根据到期和排名按序重取所需分片并复核。大量条目同时到期时仍可能涉及全部分片。先清理到期项，再按策略淘汰。通过 `set_removal_callback` 在锁外接收 `Expired`、`Capacity` 或 `Explicit`，`ttl_stats()` 按原因计数并报告尚未回收的物理占用。每次物理移除推进一次版本。覆盖存活值只计写入，滑动续期保持内容版本，零 TTL 立即回收。
 
 ```rust
 use starshard::{EvictionConfig, EvictionOptions, ttl::TtlMap};
@@ -281,6 +366,7 @@ let ttl = Duration::from_secs(60);
 cache.insert(1, "one".to_owned(), ttl).unwrap();
 cache.insert(2, "two".to_owned(), ttl).unwrap();
 assert_eq!(cache.ttl_stats().evicted, 1);
+assert_eq!(cache.metadata().entries, 1);
 assert_eq!(cache.get_and_refresh(&2, ttl).unwrap().as_deref(), Some("two"));
 ```
 
@@ -324,6 +410,8 @@ assert!(report.worker.is_none());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+`lock_wait_breakdown()` 按代次、锁类型和读写方向汇总，最多 20 行。无等待迹象、观察到竞争和仅预算耗尽的成功获取分别累计。取消等待及采集器记账耗时单列。计时包含线程调度，不可将嵌套持锁时间直接相加。
+
 锁计时默认关闭。`lock_profiles()` 汇总当前代活动分片，`lock_profile_details()` 按最近两代、锁类型和读写方向统计等待、持有、取消和中毒恢复。Tokio 在仍有协作预算时出现等待才计入竞争。只在预算耗尽时等待的获取单列为 `budget_exhausted`，这类样本也可能包含锁等待。关闭时保留已完成样本，`reset_lock_profiles()` 会清空记录并丢弃此前在途样本。采集有额外成本，内部淘汰与复制锁不在统计范围。
 
 应用周期调用 `AutoScaler::tick`，传入当前内存用量和是否存在单键热点。稳定或缩容时只需采样原子计数，多分片增长候选才扫描负载偏斜。默认只返回建议。调用 `set_enabled(true)` 后才允许启动任务，调用者须保留返回的句柄并等待结束。启动前按新目录估算剩余内存，迁移中的复制仍可能额外占用内存。
@@ -336,7 +424,35 @@ assert!(report.worker.is_none());
 
 `DurableMap::commit_batch` 支持多个 `persistence::Change` 共用一次日志同步。中断后可能恢复出一部分完整记录。`set_log_limit` 限制本次打开期间的变更日志字节，必要时自动生成检查点，重开后需重新设置。快照和临时文件另计。
 
+### 增量检查点与自动组提交
+
+`checkpoint_incremental()` 显式切换到格式 2，首次写出非空分片，后续复用未变分片。备份时需停写并复制完整目录，包括清单引用的 `.part` 文件。旧版无法读取格式 2。降级前调用 `checkpoint()` 转回单文件格式 1。自动压缩沿用最近一次成功发布的格式。
+
+`into_group_commit` 以条数和最长收集时间限制每组。队列满时 `submit` 会等待，收到回执后还需 `wait()` 确认。Tokio 调用方可使用 `commit_async`。取消等待不会撤销已提交给写线程的操作。组内任一输入验证失败会拒绝整组，I/O 结果不确定时要重开并核对序号。调用 `finish()` 排空队列并取回映射。
+
+```no_run
+use starshard::persistence::{Change, DurableMap};
+use std::time::Duration;
+
+# fn main() -> std::io::Result<()> {
+let mut store = DurableMap::<u64, String>::open("store")?;
+store.checkpoint_incremental()?;
+let writer = store.into_group_commit(64, Duration::from_millis(2))?;
+let receipt = writer.submit(Change::Insert(42, "ready".to_owned()))?;
+let ack = receipt.wait()?;
+let mut store = writer.finish()?;
+assert!(store.sequence()? >= ack.sequence);
+let stats = store.checkpoint_incremental()?;
+assert_eq!(stats.sequence, store.sequence()?);
+# Ok(())
+# }
+```
+
 ## 基准测试
+
+在 [tail_bench](examples/tail_bench.rs) 的 `shared` 或 `exclusive` 后可追加正整数指定重复次数。多轮模式合并前台操作样本计算 P99，报告迁移耗时的中位数并保留逐轮结果。[长稳脚本](scripts/run_release_soak.sh)核对进程退出和资源回收，单独记录 RSS。
+
+[开发版验证记录](ROADMAP_VALIDATION.md)列出固定轨迹的 DashMap 对照、Tokio 关闭诊断的开销、加权命中率和低配 Linux 实测。`advanced` 关闭采集时，Tokio 点操作通过共享路由标记判断是否需要采样。开启 TRACE 日志和开启锁采集是两个独立开关。
 
 [独立对照项目](compare/README.md)隔离竞品依赖。工作负载、比较口径和验收目标见[已确认的方案](docs/ROADMAP-2.6-2.9.md)。
 
